@@ -42,6 +42,7 @@ import (
 
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/audit"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/auth"
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/breaker"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/config"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/jsonrpc"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/metrics"
@@ -302,7 +303,10 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	// so knownTool reads rt once it is set; no call runs before that.
 	var rt *router.Router
 	knownTool := func(name string) bool { return rt.KnownTool(name) }
-	rt, err = router.New(routes(group, cfg, tracer, knownTool), router.Options{Logger: logger.With("component", "router")})
+	named, err := routes(group, cfg, tracer, knownTool)
+	if err == nil {
+		rt, err = router.New(named, router.Options{Logger: logger.With("component", "router")})
+	}
 	if err != nil {
 		stopTracing()
 		return errors.Join(err, closeAudit(), group.Close())
@@ -409,20 +413,43 @@ func upstreamSpecs(cfg *config.Config) []upstream.Spec {
 }
 
 // routes names each upstream for the router, wrapped for tracing, with the
-// timeout its config entry sets (zero when it sets none).
-func routes(g *upstream.Group, cfg *config.Config, tracer trace.Tracer, knownTool func(string) bool) []router.Named {
-	timeouts := make(map[string]time.Duration, len(cfg.Upstreams))
+// timeout its config entry sets (zero when it sets none) and its own
+// circuit breaker.
+func routes(g *upstream.Group, cfg *config.Config, tracer trace.Tracer, knownTool func(string) bool) ([]router.Named, error) {
+	byName := make(map[string]config.Upstream, len(cfg.Upstreams))
 	for _, u := range cfg.Upstreams {
-		if u.Timeout != nil {
-			timeouts[u.Name] = *u.Timeout
-		}
+		byName[u.Name] = u
 	}
 	members := g.Members()
 	named := make([]router.Named, len(members))
 	for i, m := range members {
-		named[i] = router.Named{Name: m.Name, Upstream: tracing.WrapUpstream(m.Name, m.Process, tracer, knownTool), Timeout: timeouts[m.Name]}
+		u := byName[m.Name]
+		b, err := breaker.New(breakerSettings(u), nil)
+		if err != nil {
+			return nil, fmt.Errorf("upstream %s: %w", m.Name, err)
+		}
+		var timeout time.Duration
+		if u.Timeout != nil {
+			timeout = *u.Timeout
+		}
+		named[i] = router.Named{Name: m.Name, Upstream: tracing.WrapUpstream(m.Name, m.Process, tracer, knownTool), Timeout: timeout, Breaker: b}
 	}
-	return named
+	return named, nil
+}
+
+// breakerSettings is the breaker defaults with u's overrides applied.
+func breakerSettings(u config.Upstream) breaker.Settings {
+	s := breaker.DefaultSettings()
+	if u.Breaker == nil {
+		return s
+	}
+	if u.Breaker.Failures != nil {
+		s.Failures = *u.Breaker.Failures
+	}
+	if u.Breaker.OpenFor != nil {
+		s.OpenFor = *u.Breaker.OpenFor
+	}
+	return s
 }
 
 // serve runs the proxy until the client is done, ctx is cancelled, or an

@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/breaker"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/fakeupstream"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/jsonrpc"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/progress"
@@ -197,6 +199,13 @@ func TestCallFailures(t *testing.T) {
 			name: "upstream gone",
 			call: func(context.Context, string, json.RawMessage) (*jsonrpc.Message, error) {
 				return nil, upstream.ErrClosed
+			},
+			wantMsg: "upstream unavailable",
+		},
+		{
+			name: "open circuit breaker is unavailable",
+			call: func(context.Context, string, json.RawMessage) (*jsonrpc.Message, error) {
+				return nil, fmt.Errorf("router: fs: %w", breaker.ErrOpen)
 			},
 			wantMsg: "upstream unavailable",
 		},

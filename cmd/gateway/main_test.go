@@ -181,6 +181,7 @@ type upstreamEntry struct {
 	command string
 	args    []string
 	timeout string // written only when set, e.g. "100ms"
+	breaker string // written only when set, e.g. "{failures: 2}"
 }
 
 // writeConfig writes a gateway config to a temp file and returns its path.
@@ -198,6 +199,9 @@ func writeConfig(t *testing.T, upstreams ...upstreamEntry) string {
 		fmt.Fprintf(&b, "  - name: %s\n    command: %q\n    args: %s\n", u.name, u.command, args)
 		if u.timeout != "" {
 			fmt.Fprintf(&b, "    timeout: %s\n", u.timeout)
+		}
+		if u.breaker != "" {
+			fmt.Fprintf(&b, "    breaker: %s\n", u.breaker)
 		}
 	}
 	fmt.Fprintf(&b, "agents:\n  - name: tester\n    key_sha256: %s\n", auth.HashKey(testAPIKey))

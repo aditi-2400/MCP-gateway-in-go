@@ -14,9 +14,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/breaker"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/jsonrpc"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/mcp"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/progress"
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/upstream"
 )
 
 // Separator joins an upstream name and a tool name: fs__read_file.
@@ -44,6 +46,9 @@ type Named struct {
 	// Timeout limits each call to this upstream. Zero means no limit of its
 	// own; a shorter deadline already on the request still wins.
 	Timeout time.Duration
+	// Breaker, if set, refuses calls while this upstream looks unhealthy.
+	// Calls that time out or find the connection closed count as failures.
+	Breaker *breaker.Breaker
 }
 
 // Options configures a Router. Zero values pick defaults.
@@ -89,13 +94,17 @@ func New(upstreams []Named, opts Options) (*Router, error) {
 		}
 		byName[u.Name] = u.Upstream
 	}
-	// Wrapped once here, so every call to the upstream gets its timeout.
+	// Wrapped once here, so every call to the upstream gets its timeout and
+	// breaker. The timeout is inside the breaker, so the breaker sees it.
 	named := make([]Named, len(upstreams))
 	for i, u := range upstreams {
 		if u.Timeout > 0 {
 			u.Upstream = &timeoutUpstream{next: u.Upstream, timeout: u.Timeout}
-			byName[u.Name] = u.Upstream
 		}
+		if u.Breaker != nil {
+			u.Upstream = &breakerUpstream{next: u.Upstream, breaker: u.Breaker}
+		}
+		byName[u.Name] = u.Upstream
 		named[i] = u
 	}
 
@@ -432,4 +441,42 @@ func (t *timeoutUpstream) Call(ctx context.Context, method string, params json.R
 	ctx, cancel := context.WithTimeout(ctx, t.timeout)
 	defer cancel()
 	return t.next.Call(ctx, method, params)
+}
+
+// breakerUpstream asks the breaker before each call and tells it how the
+// call went. A refused call returns breaker.ErrOpen and never reaches next.
+type breakerUpstream struct {
+	next    Upstream
+	breaker *breaker.Breaker
+}
+
+func (b *breakerUpstream) Call(ctx context.Context, method string, params json.RawMessage) (*jsonrpc.Message, error) {
+	done, err := b.breaker.Allow()
+	if err != nil {
+		return nil, err
+	}
+	// Ignored until the call returns, so a panic below still frees a
+	// half-open breaker's trial slot.
+	outcome := breaker.Ignored
+	defer func() { done(outcome) }()
+	resp, err := b.next.Call(ctx, method, params)
+	outcome = outcomeOf(ctx, err)
+	return resp, err
+}
+
+// outcomeOf decides what a call says about the upstream's health. Any
+// answer, even an error reply, means it is alive. Running out of time or a
+// closed connection means it may not be. A client that cancelled, or an
+// error in the gateway's own code, says nothing about the upstream.
+func outcomeOf(ctx context.Context, err error) breaker.Outcome {
+	switch {
+	case err == nil:
+		return breaker.Success
+	case errors.Is(ctx.Err(), context.Canceled):
+		return breaker.Ignored
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, upstream.ErrClosed):
+		return breaker.Failure
+	default:
+		return breaker.Ignored
+	}
 }

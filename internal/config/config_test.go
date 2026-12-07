@@ -57,6 +57,14 @@ upstreams:
 			want: []Upstream{{Name: "gh", Command: "x", Timeout: ptr(90 * time.Second)}, {Name: "fs", Command: "y"}},
 		},
 		{
+			name: "breaker, whole and partial",
+			yaml: "upstreams:\n  - name: gh\n    command: x\n    breaker: {failures: 3, open_for: 1m}\n  - name: fs\n    command: y\n    breaker:\n      open_for: 5s\n",
+			want: []Upstream{
+				{Name: "gh", Command: "x", Breaker: &Breaker{Failures: ptr(3), OpenFor: ptr(time.Minute)}},
+				{Name: "fs", Command: "y", Breaker: &Breaker{OpenFor: ptr(5 * time.Second)}},
+			},
+		},
+		{
 			name: "longest allowed name",
 			yaml: "upstreams:\n  - name: " + strings.Repeat("a", maxNameLength) + "\n    command: x\n",
 			want: []Upstream{{Name: strings.Repeat("a", maxNameLength), Command: "x"}},
@@ -108,6 +116,10 @@ func TestParseInvalid(t *testing.T) {
 		{name: "negative timeout", yaml: "upstreams:\n  - name: fs\n    command: x\n    timeout: -2s\n", wantErr: []string{"upstreams[0]", "timeout must be positive"}},
 		{name: "zero timeout", yaml: "upstreams:\n  - name: fs\n    command: x\n    timeout: 0s\n", wantErr: []string{"upstreams[0]", "timeout must be positive"}},
 		{name: "timeout without a unit", yaml: "upstreams:\n  - name: fs\n    command: x\n    timeout: 5\n", wantErr: []string{"parse"}},
+		{name: "breaker failures zero", yaml: "upstreams:\n  - name: fs\n    command: x\n    breaker: {failures: 0}\n", wantErr: []string{"upstreams[0]", "breaker failures must be at least 1"}},
+		{name: "breaker open_for zero", yaml: "upstreams:\n  - name: fs\n    command: x\n    breaker: {open_for: 0s}\n", wantErr: []string{"upstreams[0]", "breaker open_for must be positive"}},
+		{name: "breaker open_for negative", yaml: "upstreams:\n  - name: fs\n    command: x\n    breaker: {open_for: -1s}\n", wantErr: []string{"breaker open_for must be positive"}},
+		{name: "breaker unknown field", yaml: "upstreams:\n  - name: fs\n    command: x\n    breaker: {threshold: 3}\n", wantErr: []string{"parse", "threshold"}},
 		{name: "timeout not a duration", yaml: "upstreams:\n  - name: fs\n    command: x\n    timeout: soon\n", wantErr: []string{"parse"}},
 		{
 			name:    "duplicate name",

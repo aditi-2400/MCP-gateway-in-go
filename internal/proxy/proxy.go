@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/auth"
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/breaker"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/jsonrpc"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/progress"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/upstream"
@@ -162,7 +163,7 @@ func Forward(ctx context.Context, h Handler, timeout time.Duration, req *jsonrpc
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		msg = "upstream timed out"
-	case errors.Is(err, upstream.ErrClosed):
+	case errors.Is(err, upstream.ErrClosed), errors.Is(err, breaker.ErrOpen):
 		msg = "upstream unavailable"
 	}
 	return jsonrpc.NewErrorResponse(&id, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: msg})

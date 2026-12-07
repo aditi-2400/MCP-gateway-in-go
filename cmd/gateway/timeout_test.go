@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/breaker"
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/config"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/jsonrpc"
 )
 
@@ -40,5 +43,69 @@ func TestUpstreamTimeoutFromConfig(t *testing.T) {
 	}
 	if !strings.Contains(g.stderr.String(), `msg="upstream started" upstream=slow command=`) || !strings.Contains(g.stderr.String(), "timeout=100ms") {
 		t.Errorf("stderr does not log slow's timeout:\n%s", g.stderr)
+	}
+}
+
+// After enough timeouts in a row, an upstream's breaker opens: its calls
+// are refused at once, its tools leave tools/list, and other upstreams
+// carry on.
+func TestBreakerOpensAfterTimeouts(t *testing.T) {
+	cfg := writeConfig(t,
+		upstreamEntry{name: "slow", command: fakeUpstreamBin, timeout: "100ms", breaker: "{failures: 2, open_for: 1m}"},
+		upstreamEntry{name: "fast", command: fakeUpstreamBin},
+	)
+	g := startGateway(t, context.Background(), "-config", cfg)
+
+	for id := 1; id <= 2; id++ {
+		g.send(`{"jsonrpc":"2.0","id":` + strconv.Itoa(id) + `,"method":"tools/call","params":{"name":"slow__sleep","arguments":{"ms":300},` + validMeta + `}}`)
+		if resp := g.next(); resp.Error == nil || resp.Error.Message != "upstream timed out" {
+			t.Fatalf("call %d: result %s, error %v; want upstream timed out", id, resp.Result, resp.Error)
+		}
+	}
+
+	// echo would answer at once, so a fast refusal can only come from the
+	// breaker.
+	start := time.Now()
+	g.send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"slow__echo","arguments":{"text":"hi"},` + validMeta + `}}`)
+	resp := g.next()
+	if resp.Error == nil || resp.Error.Code != jsonrpc.CodeInternalError || resp.Error.Message != "upstream unavailable" {
+		t.Fatalf("call 3: result %s, error %v; want upstream unavailable", resp.Result, resp.Error)
+	}
+	if took := time.Since(start); took >= 100*time.Millisecond {
+		t.Errorf("refusal took %v, want it at once", took)
+	}
+
+	g.send(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fast__echo","arguments":{"text":"hi"},` + validMeta + `}}`)
+	if resp := g.next(); resp.Error != nil {
+		t.Fatalf("fast call: error %v", resp.Error)
+	}
+
+	g.send(`{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{` + validMeta + `}}`)
+	list := string(g.next().Result)
+	if !strings.Contains(list, `"fast__echo"`) || strings.Contains(list, `"slow__`) {
+		t.Errorf("tools/list = %s; want fast's tools and none of slow's", list)
+	}
+
+	g.in.Close()
+	if err := g.wait(); err != nil {
+		t.Fatalf("run() error = %v\nstderr:\n%s", err, g.stderr)
+	}
+}
+
+func TestBreakerSettings(t *testing.T) {
+	three, minute := 3, time.Minute
+	tests := []struct {
+		breaker *config.Breaker
+		want    breaker.Settings
+	}{
+		{nil, breaker.DefaultSettings()},
+		{&config.Breaker{}, breaker.DefaultSettings()},
+		{&config.Breaker{Failures: &three}, breaker.Settings{Failures: 3, OpenFor: breaker.DefaultOpenFor}},
+		{&config.Breaker{OpenFor: &minute}, breaker.Settings{Failures: breaker.DefaultFailures, OpenFor: time.Minute}},
+	}
+	for _, tt := range tests {
+		if got := breakerSettings(config.Upstream{Breaker: tt.breaker}); got != tt.want {
+			t.Errorf("breakerSettings(%+v) = %+v, want %+v", tt.breaker, got, tt.want)
+		}
 	}
 }

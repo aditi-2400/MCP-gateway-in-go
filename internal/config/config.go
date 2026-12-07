@@ -48,6 +48,18 @@ type Upstream struct {
 	// Timeout limits each call to this upstream. Unset, only the gateway's
 	// -call-timeout applies; when both are set, the shorter one wins.
 	Timeout *time.Duration `yaml:"timeout"`
+	// Breaker overrides the circuit breaker defaults. Every upstream has a
+	// breaker; fields left out keep their defaults.
+	Breaker *Breaker `yaml:"breaker"`
+}
+
+// Breaker holds the circuit breaker settings for one upstream. Nil fields
+// keep the gateway's defaults.
+type Breaker struct {
+	// Failures is how many failures in a row open the breaker.
+	Failures *int `yaml:"failures"`
+	// OpenFor is how long it refuses calls before letting a trial call through.
+	OpenFor *time.Duration `yaml:"open_for"`
 }
 
 // Load reads and validates the config file at path.
@@ -173,6 +185,14 @@ func (u Upstream) validate() []error {
 	}
 	if u.Timeout != nil && *u.Timeout <= 0 {
 		errs = append(errs, fmt.Errorf("timeout must be positive, got %v; leave it out to use the gateway's -call-timeout", *u.Timeout))
+	}
+	if b := u.Breaker; b != nil {
+		if b.Failures != nil && *b.Failures < 1 {
+			errs = append(errs, fmt.Errorf("breaker failures must be at least 1, got %d", *b.Failures))
+		}
+		if b.OpenFor != nil && *b.OpenFor <= 0 {
+			errs = append(errs, fmt.Errorf("breaker open_for must be positive, got %v", *b.OpenFor))
+		}
 	}
 	return errs
 }
