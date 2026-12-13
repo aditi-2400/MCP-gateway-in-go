@@ -11,6 +11,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/audit"
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/breaker"
 )
 
 func newTestMetrics() *Metrics {
@@ -114,4 +115,65 @@ func TestHandlerServesEverything(t *testing.T) {
 			t.Errorf("metrics output has no %q", want)
 		}
 	}
+}
+
+func scrapeText(t *testing.T, m *Metrics) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	body, err := io.ReadAll(rec.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+func wantLines(t *testing.T, text string, lines ...string) {
+	t.Helper()
+	for _, want := range lines {
+		if !strings.Contains(text, want+"\n") {
+			t.Errorf("metrics output has no line %q", want)
+		}
+	}
+}
+
+// Each breaker's state is read at scrape time, one series per state, and
+// its counters exist at 0 before anything happens.
+func TestBreakerMetrics(t *testing.T) {
+	m := newTestMetrics()
+	gh, err := breaker.New(breaker.Settings{Failures: 1, OpenFor: time.Hour}, breaker.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs, err := breaker.New(breaker.Settings{Failures: 1, OpenFor: time.Hour}, breaker.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.WatchBreakers(map[string]*breaker.Breaker{"github": gh, "fs": fs})
+
+	wantLines(t, scrapeText(t, m),
+		`mcpgw_upstream_breaker_state{state="closed",upstream="github"} 1`,
+		`mcpgw_upstream_breaker_state{state="open",upstream="github"} 0`,
+		`mcpgw_upstream_breaker_state{state="half_open",upstream="github"} 0`,
+		`mcpgw_upstream_breaker_opened_total{upstream="github"} 0`,
+		`mcpgw_upstream_breaker_refused_total{upstream="fs"} 0`,
+	)
+
+	done, err := gh.Allow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done(breaker.Failure)
+	m.BreakerOpened("github")
+	m.BreakerRefused("github")
+	m.BreakerRefused("github")
+
+	wantLines(t, scrapeText(t, m),
+		`mcpgw_upstream_breaker_state{state="closed",upstream="github"} 0`,
+		`mcpgw_upstream_breaker_state{state="open",upstream="github"} 1`,
+		`mcpgw_upstream_breaker_state{state="closed",upstream="fs"} 1`,
+		`mcpgw_upstream_breaker_opened_total{upstream="github"} 1`,
+		`mcpgw_upstream_breaker_refused_total{upstream="github"} 2`,
+		`mcpgw_upstream_breaker_refused_total{upstream="fs"} 0`,
+	)
 }

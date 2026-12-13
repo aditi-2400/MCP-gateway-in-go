@@ -79,6 +79,9 @@ type Options struct {
 	// while the breaker is locked, so it must be quick and must not call
 	// the breaker. Logging or counting is fine.
 	OnChange func(from, to State)
+	// OnRefuse, if set, is called for every call Allow refuses, with the
+	// same rules as OnChange.
+	OnRefuse func()
 }
 
 // Breaker is one circuit breaker. It is safe for concurrent use.
@@ -86,6 +89,7 @@ type Breaker struct {
 	settings Settings
 	now      func() time.Time
 	onChange func(from, to State)
+	onRefuse func()
 
 	mu           sync.Mutex
 	state        State
@@ -108,7 +112,7 @@ func New(s Settings, opts Options) (*Breaker, error) {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &Breaker{settings: s, now: opts.Now, onChange: opts.OnChange}, nil
+	return &Breaker{settings: s, now: opts.Now, onChange: opts.OnChange, onRefuse: opts.OnRefuse}, nil
 }
 
 // Allow asks to start one call. It returns ErrOpen if the breaker refuses.
@@ -118,13 +122,13 @@ func (b *Breaker) Allow() (done func(Outcome), err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.endOpenPeriod()
-	switch b.state {
-	case Open:
-		return nil, ErrOpen
-	case HalfOpen:
-		if b.trialRunning {
-			return nil, ErrOpen
+	switch {
+	case b.state == Open, b.state == HalfOpen && b.trialRunning:
+		if b.onRefuse != nil {
+			b.onRefuse()
 		}
+		return nil, ErrOpen
+	case b.state == HalfOpen:
 		b.trialRunning = true
 	}
 	generation := b.generation

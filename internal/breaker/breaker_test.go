@@ -294,3 +294,31 @@ func TestOnChangeReportsEveryChange(t *testing.T) {
 		t.Errorf("changes = %s\nwant      %s", got, want)
 	}
 }
+
+// OnRefuse hears every refused call, both while open and while a trial
+// call is running, and never an allowed one.
+func TestOnRefuseCountsRefusals(t *testing.T) {
+	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
+	refused := 0
+	b, err := New(Settings{Failures: 1, OpenFor: 10 * time.Second}, Options{Now: clock.Now, OnRefuse: func() { refused++ }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call(t, b, Success)
+	call(t, b, Failure)
+	if refused != 0 {
+		t.Fatalf("refused = %d after allowed calls, want 0", refused)
+	}
+	wantRefused(t, b)
+	wantRefused(t, b)
+	clock.advance(10 * time.Second)
+	done, err := b.Allow() // the trial call
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRefused(t, b) // while the trial runs
+	done(Success)
+	if refused != 3 {
+		t.Errorf("refused = %d, want 3", refused)
+	}
+}

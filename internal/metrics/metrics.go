@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/audit"
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/breaker"
 )
 
 const namespace = "mcpgw"
@@ -52,6 +53,9 @@ type Metrics struct {
 	duration *prometheus.HistogramVec
 	upstream *prometheus.HistogramVec
 	refused  prometheus.Counter
+
+	breakerOpened  *prometheus.CounterVec
+	breakerRefused *prometheus.CounterVec
 }
 
 // New registers the metrics. knownTool says whether a tool name is real
@@ -83,8 +87,16 @@ func New(knownTool, knownAgent func(string) bool) *Metrics {
 			Namespace: namespace, Name: "audit_refused_total",
 			Help: "Tool calls refused because the audit log had no room. Any increase needs a look.",
 		}),
+		breakerOpened: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "upstream_breaker_opened_total",
+			Help: "Times an upstream's circuit breaker opened, including after a failed trial call.",
+		}, []string{"upstream"}),
+		breakerRefused: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "upstream_breaker_refused_total",
+			Help: "Calls an upstream's circuit breaker refused without contacting the upstream.",
+		}, []string{"upstream"}),
 	}
-	m.reg.MustRegister(m.calls, m.denials, m.duration, m.upstream, m.refused,
+	m.reg.MustRegister(m.calls, m.denials, m.duration, m.upstream, m.refused, m.breakerOpened, m.breakerRefused,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
@@ -103,6 +115,56 @@ func (m *Metrics) WatchAuditQueue(used, capacity func() int) {
 			Help: "Audit queue size (-audit-queue).",
 		}, func() float64 { return float64(capacity()) }),
 	)
+}
+
+// WatchBreakers reports each upstream's circuit breaker: its state, read
+// at each scrape, and its counters, which start at 0 so every upstream
+// shows up before anything happens. Upstream names come from the config,
+// so the labels stay bounded.
+func (m *Metrics) WatchBreakers(breakers map[string]*breaker.Breaker) {
+	for name := range breakers {
+		m.breakerOpened.WithLabelValues(name)
+		m.breakerRefused.WithLabelValues(name)
+	}
+	m.reg.MustRegister(&breakerCollector{
+		desc: prometheus.NewDesc(prometheus.BuildFQName(namespace, "", "upstream_breaker_state"),
+			"Circuit breaker state per upstream: 1 for the current state (closed, open, half_open), 0 for the others.",
+			[]string{"upstream", "state"}, nil),
+		breakers: breakers,
+	})
+}
+
+// BreakerOpened counts one upstream's breaker opening.
+func (m *Metrics) BreakerOpened(upstream string) {
+	m.breakerOpened.WithLabelValues(upstream).Inc()
+}
+
+// BreakerRefused counts one call an upstream's breaker refused.
+func (m *Metrics) BreakerRefused(upstream string) {
+	m.breakerRefused.WithLabelValues(upstream).Inc()
+}
+
+// breakerCollector reads every breaker's state when Prometheus scrapes, so
+// an open breaker whose time is up shows as half open even before the next
+// call arrives.
+type breakerCollector struct {
+	desc     *prometheus.Desc
+	breakers map[string]*breaker.Breaker
+}
+
+func (c *breakerCollector) Describe(ch chan<- *prometheus.Desc) { ch <- c.desc }
+
+func (c *breakerCollector) Collect(ch chan<- prometheus.Metric) {
+	for name, b := range c.breakers {
+		current := b.State()
+		for _, s := range []breaker.State{breaker.Closed, breaker.Open, breaker.HalfOpen} {
+			v := 0.0
+			if s == current {
+				v = 1
+			}
+			ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, v, name, s.String())
+		}
+	}
 }
 
 // CallDone counts one finished tool call.

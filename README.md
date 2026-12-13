@@ -89,7 +89,7 @@ When an upstream doesn't reply, the client gets a JSON-RPC error (`-32603`) sayi
 | Rate limiting | Token bucket per agent and per tool | Built |
 | Audit log | Append-only SQLite log of every tool call, with redacted arguments | Built |
 | Observability | Prometheus metrics and OpenTelemetry traces | Built |
-| Resilience | Timeouts, circuit breakers, no automatic retries on tools with side effects | Timeouts and circuit breakers built; metrics for breakers next |
+| Resilience | Timeouts, circuit breakers, no automatic retries on tools with side effects | Timeouts and circuit breakers built, with logs and metrics |
 | Description pinning | Hashes tool descriptions and quarantines a tool if its description changes | Planned |
 
 ## Design rules
@@ -318,8 +318,13 @@ Because the request has a `progressToken`, the reply is an SSE stream: two `noti
 | `mcpgw_upstream_latency_seconds` | tool | time forwarded calls spent upstream |
 | `mcpgw_audit_refused_total` | | calls refused because the audit queue was full |
 | `mcpgw_audit_queue_slots_used`, `mcpgw_audit_queue_slots` | | how full the audit queue is |
+| `mcpgw_upstream_breaker_state` | upstream, state | 1 for each upstream's current breaker state (`closed`, `open`, `half_open`), 0 for the other two; read at each scrape |
+| `mcpgw_upstream_breaker_opened_total` | upstream | times the breaker opened, including after a failed trial call |
+| `mcpgw_upstream_breaker_refused_total` | upstream | calls the breaker refused without contacting the upstream |
 
 Go runtime and process metrics (`go_*`, `process_*`) are included too.
+
+An alert on `max(mcpgw_upstream_breaker_state{state="open"}) == 1` fires while any upstream is cut off.
 
 The counts come from the audit layer, so metrics and the audit log always count the same calls. Comparing the two time histograms shows how much time the gateway itself adds.
 

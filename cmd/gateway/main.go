@@ -303,7 +303,13 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	// so knownTool reads rt once it is set; no call runs before that.
 	var rt *router.Router
 	knownTool := func(name string) bool { return rt.KnownTool(name) }
-	named, err := routes(group, cfg, tracer, knownTool, logger)
+	// Metrics exist before the breakers, so each breaker can count into
+	// them from the start. Nil without -metrics.
+	var m *metrics.Metrics
+	if metricsLn != nil {
+		m = metrics.New(knownTool, knownAgents(cfg))
+	}
+	named, err := routes(group, cfg, tracer, knownTool, logger, m)
 	if err == nil {
 		rt, err = router.New(named, router.Options{Logger: logger.With("component", "router")})
 	}
@@ -333,9 +339,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	prx.Store(p)
 
 	var ms *metricsServer
-	if metricsLn != nil {
-		m := metrics.New(rt.KnownTool, knownAgents(cfg))
+	if m != nil {
 		m.WatchAuditQueue(recorder.Used, recorder.Capacity)
+		m.WatchBreakers(breakersOf(named))
 		audited.SetObserver(m)
 		ms = startMetrics(metricsLn, m.Handler(), logger.With("component", "metrics"))
 	}
@@ -415,29 +421,57 @@ func upstreamSpecs(cfg *config.Config) []upstream.Spec {
 // routes names each upstream for the router, wrapped for tracing, with the
 // timeout its config entry sets (zero when it sets none) and its own
 // circuit breaker.
-func routes(g *upstream.Group, cfg *config.Config, tracer trace.Tracer, knownTool func(string) bool, logger *slog.Logger) ([]router.Named, error) {
+// m may be nil (no -metrics); then breakers only log.
+func routes(g *upstream.Group, cfg *config.Config, tracer trace.Tracer, knownTool func(string) bool, logger *slog.Logger, m *metrics.Metrics) ([]router.Named, error) {
 	byName := make(map[string]config.Upstream, len(cfg.Upstreams))
 	for _, u := range cfg.Upstreams {
 		byName[u.Name] = u
 	}
 	members := g.Members()
 	named := make([]router.Named, len(members))
-	for i, m := range members {
-		u := byName[m.Name]
+	for i, member := range members {
+		u := byName[member.Name]
 		settings := breakerSettings(u)
-		b, err := breaker.New(settings, breaker.Options{
-			OnChange: logBreakerChange(logger.With("component", "breaker", "upstream", m.Name), settings),
-		})
+		b, err := breaker.New(settings, breakerOptions(member.Name, settings, logger, m))
 		if err != nil {
-			return nil, fmt.Errorf("upstream %s: %w", m.Name, err)
+			return nil, fmt.Errorf("upstream %s: %w", member.Name, err)
 		}
 		var timeout time.Duration
 		if u.Timeout != nil {
 			timeout = *u.Timeout
 		}
-		named[i] = router.Named{Name: m.Name, Upstream: tracing.WrapUpstream(m.Name, m.Process, tracer, knownTool), Timeout: timeout, Breaker: b}
+		named[i] = router.Named{Name: member.Name, Upstream: tracing.WrapUpstream(member.Name, member.Process, tracer, knownTool), Timeout: timeout, Breaker: b}
 	}
 	return named, nil
+}
+
+// breakerOptions hooks one upstream's breaker to the log and, if m isn't
+// nil, to the metrics.
+func breakerOptions(upstream string, s breaker.Settings, logger *slog.Logger, m *metrics.Metrics) breaker.Options {
+	logChange := logBreakerChange(logger.With("component", "breaker", "upstream", upstream), s)
+	if m == nil {
+		return breaker.Options{OnChange: logChange}
+	}
+	return breaker.Options{
+		OnChange: func(from, to breaker.State) {
+			logChange(from, to)
+			if to == breaker.Open {
+				m.BreakerOpened(upstream)
+			}
+		},
+		OnRefuse: func() { m.BreakerRefused(upstream) },
+	}
+}
+
+// breakersOf maps each upstream name to its breaker, for the metrics.
+func breakersOf(named []router.Named) map[string]*breaker.Breaker {
+	out := make(map[string]*breaker.Breaker, len(named))
+	for _, n := range named {
+		if n.Breaker != nil {
+			out[n.Name] = n.Breaker
+		}
+	}
+	return out
 }
 
 // logBreakerChange returns an OnChange that logs one upstream's breaker.

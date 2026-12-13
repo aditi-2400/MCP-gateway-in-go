@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/breaker"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/config"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/jsonrpc"
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/metrics"
 )
 
 // An upstream's own timeout ends its slow calls early, and leaves other
@@ -56,7 +59,8 @@ func TestBreakerOpensAfterTimeouts(t *testing.T) {
 		upstreamEntry{name: "slow", command: fakeUpstreamBin, timeout: "100ms", breaker: "{failures: 2, open_for: 1m}"},
 		upstreamEntry{name: "fast", command: fakeUpstreamBin},
 	)
-	g := startGateway(t, context.Background(), "-config", cfg)
+	g := startGateway(t, context.Background(), "-config", cfg, "-metrics", "127.0.0.1:0")
+	base := waitForMetrics(t, g.stderr)
 
 	for id := 1; id <= 2; id++ {
 		g.send(`{"jsonrpc":"2.0","id":` + strconv.Itoa(id) + `,"method":"tools/call","params":{"name":"slow__sleep","arguments":{"ms":300},` + validMeta + `}}`)
@@ -80,6 +84,20 @@ func TestBreakerOpensAfterTimeouts(t *testing.T) {
 	g.send(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fast__echo","arguments":{"text":"hi"},` + validMeta + `}}`)
 	if resp := g.next(); resp.Error != nil {
 		t.Fatalf("fast call: error %v", resp.Error)
+	}
+
+	// Scraped before tools/list, which would be one more refusal.
+	_, text := scrape(t, http.MethodGet, base+"/metrics")
+	for _, want := range []string{
+		`mcpgw_upstream_breaker_state{state="open",upstream="slow"} 1`,
+		`mcpgw_upstream_breaker_state{state="closed",upstream="fast"} 1`,
+		`mcpgw_upstream_breaker_opened_total{upstream="slow"} 1`,
+		`mcpgw_upstream_breaker_opened_total{upstream="fast"} 0`,
+		`mcpgw_upstream_breaker_refused_total{upstream="slow"} 1`,
+	} {
+		if !strings.Contains(text, want+"\n") {
+			t.Errorf("metrics have no line %q", want)
+		}
 	}
 
 	g.send(`{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{` + validMeta + `}}`)
@@ -140,5 +158,48 @@ level=INFO msg="circuit breaker closed: calls flow again"
 `
 	if got := buf.String(); got != want {
 		t.Errorf("log =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// With metrics, "opened" counts only changes into open (a failed trial
+// opens it again, so that counts too), and refusals are counted. Without
+// metrics, changes are still logged.
+func TestBreakerOptions(t *testing.T) {
+	m := metrics.New(func(string) bool { return true }, func(string) bool { return true })
+	b, err := breaker.New(breaker.Settings{Failures: 1, OpenFor: time.Hour}, breaker.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.WatchBreakers(map[string]*breaker.Breaker{"gh": b})
+	opts := breakerOptions("gh", breaker.DefaultSettings(), slog.New(slog.DiscardHandler), m)
+	for _, c := range [][2]breaker.State{
+		{breaker.Closed, breaker.Open},
+		{breaker.Open, breaker.HalfOpen},
+		{breaker.HalfOpen, breaker.Open},
+		{breaker.Open, breaker.HalfOpen},
+		{breaker.HalfOpen, breaker.Closed},
+	} {
+		opts.OnChange(c[0], c[1])
+	}
+	opts.OnRefuse()
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, want := range []string{
+		`mcpgw_upstream_breaker_opened_total{upstream="gh"} 2`,
+		`mcpgw_upstream_breaker_refused_total{upstream="gh"} 1`,
+	} {
+		if !strings.Contains(rec.Body.String(), want+"\n") {
+			t.Errorf("metrics have no line %q", want)
+		}
+	}
+
+	var buf bytes.Buffer
+	noMetrics := breakerOptions("gh", breaker.DefaultSettings(), slog.New(slog.NewTextHandler(&buf, nil)), nil)
+	noMetrics.OnChange(breaker.Closed, breaker.Open)
+	if !strings.Contains(buf.String(), `msg="circuit breaker opened" component=breaker upstream=gh`) {
+		t.Errorf("without metrics, log = %q; want the opened line", buf.String())
+	}
+	if noMetrics.OnRefuse != nil {
+		noMetrics.OnRefuse() // must not panic on nil metrics
 	}
 }
