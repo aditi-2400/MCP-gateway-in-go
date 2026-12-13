@@ -38,7 +38,7 @@ flowchart TD
   AU --> P["Policy<br/>tool and arguments"]:::check
   P -.->|denied| X2["Call stopped"]:::refusal
   P --> RL["Rate limit<br/>per agent + tool"]:::check
-  RL -.->|empty| X3["Rate limited<br/>-31029"]:::refusal
+  RL -.->|over the limit| X3["Rate limited<br/>out of tokens for this tool<br/>-31029, retry after N ms"]:::refusal
   RL --> R["Router<br/>pick upstream by prefix"]:::router
   R --> B["Circuit breaker<br/>one per upstream<br/>opens after 5 failures in a row"]:::resilience
   B -.->|open| X4["Refused at once<br/>#quot;upstream unavailable#quot;<br/>tools leave tools/list"]:::refusal
@@ -179,7 +179,7 @@ At least one agent is required. The file holds only the SHA-256 of each API key,
 
 An upstream's `timeout` limits each call to it, both `tools/call` and `tools/list`. Without one, only `-call-timeout` (60s by default) applies; with both, the shorter one wins. A call that runs out of time gets `-32603` "upstream timed out", the upstream is told to stop with `notifications/cancelled`, and the call is never retried. In `tools/list`, an upstream that runs out of time is left out and the others are still listed. Write it with a unit (`500ms`, `10s`, `1m`); `0s` and negative values are rejected.
 
-Every upstream also has a circuit breaker. After `failures` calls in a row that time out or find the connection closed (5 by default), the breaker opens: for `open_for` (30s by default) calls to that upstream are refused at once with `-32603` "upstream unavailable", and its tools are left out of `tools/list`. Then one trial call is let through. If it gets an answer the breaker closes; if not, it stays open for another `open_for`. Error replies and tool results with `isError` count as answers, since the upstream is clearly running, and a client cancelling counts as nothing. Either field can be left out to keep its default.
+Every upstream also has a circuit breaker. After `failures` calls in a row that time out or find the connection closed (5 by default), the breaker opens: for `open_for` (30s by default) calls to that upstream are refused at once with `-32603` "upstream unavailable", and its tools are left out of `tools/list`. Then one trial call is let through. If it gets an answer the breaker closes; if not, it stays open for another `open_for`. Error replies and tool results with `isError` count as answers, since the upstream is clearly running, and a client cancelling counts as nothing. Either field can be left out to keep its default. Every change is logged with `component=breaker` and the upstream's name; opening is a warning.
 
 ### API keys
 

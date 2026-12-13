@@ -51,11 +51,12 @@
 <rect x="335.0" y="512" width="270" height="54" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="2"/>
 <text x="470.0" y="536" text-anchor="middle" font-weight="700" font-size="14" fill="#111827">Rate limit</text>
 <text x="470.0" y="552" text-anchor="middle" font-size="12" fill="#374151">token bucket per agent + tool</text>
-<rect x="20" y="512.0" width="220" height="54" rx="10" fill="#ffffff" stroke="#dc2626" stroke-width="2" stroke-dasharray="6 4"/>
-<text x="130.0" y="536.0" text-anchor="middle" font-weight="700" font-size="14" fill="#dc2626">Rate limited</text>
-<text x="130.0" y="552.0" text-anchor="middle" font-size="12" fill="#374151">-31029, retry after N ms</text>
+<rect x="20" y="504.0" width="220" height="70" rx="10" fill="#ffffff" stroke="#dc2626" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="130.0" y="528.0" text-anchor="middle" font-weight="700" font-size="14" fill="#dc2626">Rate limited</text>
+<text x="130.0" y="544.0" text-anchor="middle" font-size="12" fill="#374151">out of tokens for this tool</text>
+<text x="130.0" y="560.0" text-anchor="middle" font-size="12" fill="#374151">-31029, retry after N ms</text>
 <line x1="335.0" y1="539.0" x2="244" y2="539.0" stroke="#dc2626" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrow-red)"/>
-<text x="289.5" y="532.0" text-anchor="middle" font-size="11" fill="#dc2626" font-style="italic" stroke="#ffffff" stroke-width="4" paint-order="stroke">empty bucket</text>
+<text x="289.5" y="532.0" text-anchor="middle" font-size="11" fill="#dc2626" font-style="italic" stroke="#ffffff" stroke-width="4" paint-order="stroke">over the limit</text>
 <rect x="335.0" y="612" width="270" height="70" rx="10" fill="#dcfce7" stroke="#15803d" stroke-width="2"/>
 <text x="470.0" y="636" text-anchor="middle" font-weight="700" font-size="14" fill="#111827">Router</text>
 <text x="470.0" y="652" text-anchor="middle" font-size="12" fill="#374151">tools/list: ask all, merge, prefix</text>
