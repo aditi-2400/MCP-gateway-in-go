@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/audit"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/breaker"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/config"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/jsonrpc"
@@ -112,6 +114,22 @@ func TestBreakerOpensAfterTimeouts(t *testing.T) {
 	}
 	if want := `level=WARN msg="circuit breaker opened" component=breaker upstream=slow failures=2 open_for=1m0s`; !strings.Contains(g.stderr.String(), want) {
 		t.Errorf("stderr has no %q:\n%s", want, g.stderr)
+	}
+
+	// The refused call is in the audit log as allowed but unanswered, with a
+	// reason that tells it apart from a timeout, and no upstream time.
+	db, err := sql.Open("sqlite", auditDBFor(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var decision, status, reason string
+	var latency int64
+	if err := db.QueryRow(`SELECT decision, status, reason, latency_us FROM audit_log WHERE tool = 'slow__echo'`).Scan(&decision, &status, &reason, &latency); err != nil {
+		t.Fatal(err)
+	}
+	if decision != "allowed" || status != "no_response" || !strings.HasSuffix(reason, "; "+audit.BreakerOpenReason) || latency != 0 {
+		t.Errorf("audit row = %s, %s, %q, %dus; want allowed, no_response, reason ending in the breaker reason, 0us", decision, status, reason, latency)
 	}
 }
 

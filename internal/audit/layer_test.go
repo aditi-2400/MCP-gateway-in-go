@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/audit/note"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/auth"
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/breaker"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/jsonrpc"
 )
 
@@ -109,6 +111,16 @@ func TestLayerRecordsOutcomes(t *testing.T) {
 				return nil, context.DeadlineExceeded
 			},
 			decision: Allowed, status: StatusNoResponse, reason: "ok", rule: "w: fs__write_file", latency: 30 * time.Second,
+		},
+		{
+			// The breaker refused it: allowed by the policy, but it never
+			// reached the upstream. The reason says why, after the policy's.
+			name: "circuit breaker open",
+			do: func(ctx context.Context) (*jsonrpc.Message, error) {
+				note.Allow(ctx, "ok", "w: fs__write_file")
+				return nil, fmt.Errorf("router: fs: %w", breaker.ErrOpen)
+			},
+			decision: Allowed, status: StatusNoResponse, reason: "ok; upstream unavailable: circuit breaker open", rule: "w: fs__write_file",
 		},
 		{
 			name: "nobody decided",
@@ -269,6 +281,21 @@ func TestUpstreamTimer(t *testing.T) {
 	}
 	if got := n.Get(); !got.Forwarded || got.Latency != 42*time.Millisecond {
 		t.Errorf("note = %+v, want forwarded with 42ms", got)
+	}
+}
+
+// A call the circuit breaker refused never reached the upstream, so it has
+// no upstream time.
+func TestUpstreamTimerSkipsBreakerRefusals(t *testing.T) {
+	ctx, n := note.New(context.Background())
+	timer := TimeUpstream(&scriptedNext{do: func(context.Context) (*jsonrpc.Message, error) {
+		return nil, fmt.Errorf("router: fs: %w", breaker.ErrOpen)
+	}})
+	if _, err := timer.Call(ctx, "tools/call", nil); !errors.Is(err, breaker.ErrOpen) {
+		t.Fatalf("err = %v, want ErrOpen passed through", err)
+	}
+	if got := n.Get(); got.Forwarded || got.Latency != 0 {
+		t.Errorf("note = %+v, want not forwarded and no latency", got)
 	}
 }
 

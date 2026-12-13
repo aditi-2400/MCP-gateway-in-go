@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/audit/note"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/auth"
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/breaker"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/jsonrpc"
 )
 
@@ -44,6 +46,11 @@ type Layer struct {
 // UnavailableMessage is the error message of a call refused because the
 // audit log had no room for it.
 const UnavailableMessage = "audit log unavailable"
+
+// BreakerOpenReason is added to the reason of a call the upstream's circuit
+// breaker refused. Its status is no_response, like a timeout; the reason is
+// what tells the two apart.
+const BreakerOpenReason = "upstream unavailable: circuit breaker open"
 
 // Observer hears about every audited call, for metrics. It is called on the
 // request's goroutine, so it must be quick and must not block.
@@ -151,6 +158,11 @@ func fillOutcome(e *Entry, s note.Snapshot, resp *jsonrpc.Message, err error) {
 			e.Decision, e.Reason = Denied, "stopped before a policy decision"
 		}
 	}
+	if errors.Is(err, breaker.ErrOpen) {
+		// Allowed by the policy, but refused before reaching the upstream.
+		// Kept after the policy's reason, so both stay in the log.
+		e.Reason += "; " + BreakerOpenReason
+	}
 	switch {
 	case err != nil || resp == nil:
 		e.Status = StatusNoResponse
@@ -182,12 +194,18 @@ func TimeUpstream(next Handler) *UpstreamTimer {
 }
 
 // Call times tools/call and passes everything on.
-func (u *UpstreamTimer) Call(ctx context.Context, method string, params json.RawMessage) (*jsonrpc.Message, error) {
+func (u *UpstreamTimer) Call(ctx context.Context, method string, params json.RawMessage) (resp *jsonrpc.Message, err error) {
 	if method != "tools/call" {
 		return u.next.Call(ctx, method, params)
 	}
 	start := u.now()
-	defer func() { note.Upstream(ctx, u.now().Sub(start)) }()
+	// Deferred, so the time is noted even if a layer below panics. A call
+	// the circuit breaker refused never reached the upstream, so it has none.
+	defer func() {
+		if !errors.Is(err, breaker.ErrOpen) {
+			note.Upstream(ctx, u.now().Sub(start))
+		}
+	}()
 	return u.next.Call(ctx, method, params)
 }
 
