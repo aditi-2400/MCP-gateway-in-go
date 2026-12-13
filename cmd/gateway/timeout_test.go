@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"strconv"
 	"strings"
 	"testing"
@@ -90,6 +92,9 @@ func TestBreakerOpensAfterTimeouts(t *testing.T) {
 	if err := g.wait(); err != nil {
 		t.Fatalf("run() error = %v\nstderr:\n%s", err, g.stderr)
 	}
+	if want := `level=WARN msg="circuit breaker opened" component=breaker upstream=slow failures=2 open_for=1m0s`; !strings.Contains(g.stderr.String(), want) {
+		t.Errorf("stderr has no %q:\n%s", want, g.stderr)
+	}
 }
 
 func TestBreakerSettings(t *testing.T) {
@@ -107,5 +112,33 @@ func TestBreakerSettings(t *testing.T) {
 		if got := breakerSettings(config.Upstream{Breaker: tt.breaker}); got != tt.want {
 			t.Errorf("breakerSettings(%+v) = %+v, want %+v", tt.breaker, got, tt.want)
 		}
+	}
+}
+
+func TestLogBreakerChange(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	}))
+	onChange := logBreakerChange(logger, breaker.Settings{Failures: 3, OpenFor: time.Minute})
+	onChange(breaker.Closed, breaker.Open)
+	onChange(breaker.Open, breaker.HalfOpen)
+	onChange(breaker.HalfOpen, breaker.Open)
+	onChange(breaker.Open, breaker.HalfOpen)
+	onChange(breaker.HalfOpen, breaker.Closed)
+
+	want := `level=WARN msg="circuit breaker opened" failures=3 open_for=1m0s
+level=INFO msg="circuit breaker half open: letting one trial call through"
+level=WARN msg="circuit breaker opened again: the trial call failed" open_for=1m0s
+level=INFO msg="circuit breaker half open: letting one trial call through"
+level=INFO msg="circuit breaker closed: calls flow again"
+`
+	if got := buf.String(); got != want {
+		t.Errorf("log =\n%s\nwant\n%s", got, want)
 	}
 }

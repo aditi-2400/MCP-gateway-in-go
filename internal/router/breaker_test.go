@@ -18,7 +18,7 @@ import (
 // call shows how it was counted.
 func newBreaker(t *testing.T) *breaker.Breaker {
 	t.Helper()
-	b, err := breaker.New(breaker.Settings{Failures: 1, OpenFor: time.Hour}, nil)
+	b, err := breaker.New(breaker.Settings{Failures: 1, OpenFor: time.Hour}, breaker.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestBreakerCountsOnlyUpstreamFailures(t *testing.T) {
 // A success while closed resets the count, so the breaker sees replies
 // too, not only failures.
 func TestBreakerSeesSuccesses(t *testing.T) {
-	b, err := breaker.New(breaker.Settings{Failures: 2, OpenFor: time.Hour}, nil)
+	b, err := breaker.New(breaker.Settings{Failures: 2, OpenFor: time.Hour}, breaker.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestToolsListLeavesOutAnUpstreamWithAnOpenBreaker(t *testing.T) {
 // would refuse every call from then on.
 func TestPanickingTrialFreesTheSlot(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
-	b, err := breaker.New(breaker.Settings{Failures: 1, OpenFor: time.Second}, func() time.Time { return now })
+	b, err := breaker.New(breaker.Settings{Failures: 1, OpenFor: time.Second}, breaker.Options{Now: func() time.Time { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}

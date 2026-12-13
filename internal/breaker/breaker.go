@@ -71,10 +71,21 @@ func DefaultSettings() Settings {
 	return Settings{Failures: DefaultFailures, OpenFor: DefaultOpenFor}
 }
 
+// Options are optional parts of a Breaker.
+type Options struct {
+	// Now is the clock. Nil means time.Now.
+	Now func() time.Time
+	// OnChange, if set, is called on every state change, in order. It runs
+	// while the breaker is locked, so it must be quick and must not call
+	// the breaker. Logging or counting is fine.
+	OnChange func(from, to State)
+}
+
 // Breaker is one circuit breaker. It is safe for concurrent use.
 type Breaker struct {
 	settings Settings
 	now      func() time.Time
+	onChange func(from, to State)
 
 	mu           sync.Mutex
 	state        State
@@ -86,18 +97,18 @@ type Breaker struct {
 	generation uint64
 }
 
-// New returns a closed breaker. now is the clock; nil means time.Now.
-func New(s Settings, now func() time.Time) (*Breaker, error) {
+// New returns a closed breaker.
+func New(s Settings, opts Options) (*Breaker, error) {
 	if s.Failures < 1 {
 		return nil, fmt.Errorf("breaker: failures must be at least 1, got %d", s.Failures)
 	}
 	if s.OpenFor <= 0 {
 		return nil, fmt.Errorf("breaker: open period must be positive, got %v", s.OpenFor)
 	}
-	if now == nil {
-		now = time.Now
+	if opts.Now == nil {
+		opts.Now = time.Now
 	}
-	return &Breaker{settings: s, now: now}, nil
+	return &Breaker{settings: s, now: opts.Now, onChange: opts.OnChange}, nil
 }
 
 // Allow asks to start one call. It returns ErrOpen if the breaker refuses.
@@ -169,11 +180,15 @@ func (b *Breaker) endOpenPeriod() {
 
 // setState moves to s and starts it fresh. b.mu must be held.
 func (b *Breaker) setState(s State) {
+	from := b.state
 	b.state = s
 	b.generation++
 	b.failures = 0
 	b.trialRunning = false
 	if s == Open {
 		b.openUntil = b.now().Add(b.settings.OpenFor)
+	}
+	if b.onChange != nil {
+		b.onChange(from, s)
 	}
 }

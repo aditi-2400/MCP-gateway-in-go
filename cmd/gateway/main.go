@@ -303,7 +303,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	// so knownTool reads rt once it is set; no call runs before that.
 	var rt *router.Router
 	knownTool := func(name string) bool { return rt.KnownTool(name) }
-	named, err := routes(group, cfg, tracer, knownTool)
+	named, err := routes(group, cfg, tracer, knownTool, logger)
 	if err == nil {
 		rt, err = router.New(named, router.Options{Logger: logger.With("component", "router")})
 	}
@@ -415,7 +415,7 @@ func upstreamSpecs(cfg *config.Config) []upstream.Spec {
 // routes names each upstream for the router, wrapped for tracing, with the
 // timeout its config entry sets (zero when it sets none) and its own
 // circuit breaker.
-func routes(g *upstream.Group, cfg *config.Config, tracer trace.Tracer, knownTool func(string) bool) ([]router.Named, error) {
+func routes(g *upstream.Group, cfg *config.Config, tracer trace.Tracer, knownTool func(string) bool, logger *slog.Logger) ([]router.Named, error) {
 	byName := make(map[string]config.Upstream, len(cfg.Upstreams))
 	for _, u := range cfg.Upstreams {
 		byName[u.Name] = u
@@ -424,7 +424,10 @@ func routes(g *upstream.Group, cfg *config.Config, tracer trace.Tracer, knownToo
 	named := make([]router.Named, len(members))
 	for i, m := range members {
 		u := byName[m.Name]
-		b, err := breaker.New(breakerSettings(u), nil)
+		settings := breakerSettings(u)
+		b, err := breaker.New(settings, breaker.Options{
+			OnChange: logBreakerChange(logger.With("component", "breaker", "upstream", m.Name), settings),
+		})
 		if err != nil {
 			return nil, fmt.Errorf("upstream %s: %w", m.Name, err)
 		}
@@ -435,6 +438,23 @@ func routes(g *upstream.Group, cfg *config.Config, tracer trace.Tracer, knownToo
 		named[i] = router.Named{Name: m.Name, Upstream: tracing.WrapUpstream(m.Name, m.Process, tracer, knownTool), Timeout: timeout, Breaker: b}
 	}
 	return named, nil
+}
+
+// logBreakerChange returns an OnChange that logs one upstream's breaker.
+// Opening is a warning, since calls to that upstream are being refused.
+func logBreakerChange(logger *slog.Logger, s breaker.Settings) func(from, to breaker.State) {
+	return func(from, to breaker.State) {
+		switch {
+		case to == breaker.Open && from == breaker.HalfOpen:
+			logger.Warn("circuit breaker opened again: the trial call failed", "open_for", s.OpenFor)
+		case to == breaker.Open:
+			logger.Warn("circuit breaker opened", "failures", s.Failures, "open_for", s.OpenFor)
+		case to == breaker.HalfOpen:
+			logger.Info("circuit breaker half open: letting one trial call through")
+		case to == breaker.Closed:
+			logger.Info("circuit breaker closed: calls flow again")
+		}
+	}
 }
 
 // breakerSettings is the breaker defaults with u's overrides applied.

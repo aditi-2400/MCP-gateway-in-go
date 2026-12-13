@@ -2,6 +2,7 @@ package breaker
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,7 +29,7 @@ func (c *fakeClock) advance(d time.Duration) {
 func newTestBreaker(t *testing.T) (*Breaker, *fakeClock) {
 	t.Helper()
 	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
-	b, err := New(Settings{Failures: 3, OpenFor: 10 * time.Second}, clock.Now)
+	b, err := New(Settings{Failures: 3, OpenFor: 10 * time.Second}, Options{Now: clock.Now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,13 +201,13 @@ func TestDoneTwiceCountsOnce(t *testing.T) {
 
 func TestNewChecksSettings(t *testing.T) {
 	for _, s := range []Settings{{Failures: 0, OpenFor: time.Second}, {Failures: 1, OpenFor: 0}, {Failures: -1, OpenFor: -time.Second}} {
-		if _, err := New(s, nil); err == nil {
+		if _, err := New(s, Options{}); err == nil {
 			t.Errorf("New(%+v): no error", s)
 		}
 	}
-	b, err := New(Settings{Failures: 1, OpenFor: time.Second}, nil)
+	b, err := New(Settings{Failures: 1, OpenFor: time.Second}, Options{})
 	if err != nil || b == nil {
-		t.Fatalf("New with a nil clock = %v, %v; want the real clock", b, err)
+		t.Fatalf("New with no clock = %v, %v; want the real clock", b, err)
 	}
 }
 
@@ -261,7 +262,35 @@ func TestDefaultSettings(t *testing.T) {
 	if s.Failures != 5 || s.OpenFor != 30*time.Second {
 		t.Errorf("DefaultSettings() = %+v, want 5 failures and 30s", s)
 	}
-	if _, err := New(s, nil); err != nil {
+	if _, err := New(s, Options{}); err != nil {
 		t.Errorf("New(DefaultSettings()) = %v", err)
+	}
+}
+
+// OnChange hears every state change, in order, and nothing else.
+func TestOnChangeReportsEveryChange(t *testing.T) {
+	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
+	var changes []string
+	b, err := New(Settings{Failures: 2, OpenFor: 10 * time.Second}, Options{
+		Now:      clock.Now,
+		OnChange: func(from, to State) { changes = append(changes, from.String()+">"+to.String()) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call(t, b, Failure)
+	call(t, b, Ignored)
+	call(t, b, Success) // no change: still closed
+	call(t, b, Failure)
+	call(t, b, Failure) // opens
+	wantRefused(t, b)
+	clock.advance(10 * time.Second)
+	call(t, b, Failure) // trial fails: open again
+	clock.advance(10 * time.Second)
+	call(t, b, Success) // trial works: closed
+
+	want := "closed>open open>half_open half_open>open open>half_open half_open>closed"
+	if got := strings.Join(changes, " "); got != want {
+		t.Errorf("changes = %s\nwant      %s", got, want)
 	}
 }
