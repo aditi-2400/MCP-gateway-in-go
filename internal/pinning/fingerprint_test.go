@@ -1,6 +1,8 @@
 package pinning
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"regexp"
 	"testing"
@@ -19,11 +21,29 @@ const baseTool = `{
 
 func mustFingerprint(t *testing.T, tool string) string {
 	t.Helper()
-	fp, err := Fingerprint(json.RawMessage(tool))
+	pin, err := Fingerprint(json.RawMessage(tool))
 	if err != nil {
 		t.Fatalf("Fingerprint(%s): %v", tool, err)
 	}
-	return fp
+	return pin.Hash
+}
+
+// The stored definition is what was hashed, in its standard form, so the
+// CLI can show it and anyone can check the hash against it.
+func TestFingerprintDefinition(t *testing.T) {
+	pin, err := Fingerprint(json.RawMessage(`{"title":null,"name":"x","annotations":{"a":1},
+		"inputSchema":{"type":"object","properties":{}},"description":"d"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"description":"d","inputSchema":{"properties":{},"type":"object"},"name":"x"}`
+	if string(pin.Definition) != want {
+		t.Errorf("definition = %s, want %s", pin.Definition, want)
+	}
+	sum := sha256.Sum256(pin.Definition)
+	if pin.Hash != "sha256:"+hex.EncodeToString(sum[:]) {
+		t.Errorf("hash %s is not the SHA-256 of the definition", pin.Hash)
+	}
 }
 
 func TestFingerprintFormat(t *testing.T) {
@@ -126,8 +146,8 @@ func TestFingerprintRejectsBadTools(t *testing.T) {
 	}
 	for _, tc := range bad {
 		t.Run(tc.name, func(t *testing.T) {
-			if fp, err := Fingerprint(json.RawMessage(tc.tool)); err == nil {
-				t.Errorf("Fingerprint(%s) = %s, want an error", tc.tool, fp)
+			if pin, err := Fingerprint(json.RawMessage(tc.tool)); err == nil {
+				t.Errorf("Fingerprint(%s) = %s, want an error", tc.tool, pin.Hash)
 			}
 		})
 	}

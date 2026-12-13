@@ -20,18 +20,27 @@ import (
 // alarm.
 var pinnedFields = []string{"name", "title", "description", "inputSchema"}
 
-// Fingerprint returns "sha256:<hex>" for the pinned fields of one tool from
-// an upstream's tools/list. Key order and spacing don't change it, and a
-// missing field counts the same as null.
-func Fingerprint(tool json.RawMessage) (string, error) {
+// Pin is one version of a tool as the gateway saw it.
+type Pin struct {
+	// Hash is "sha256:<hex>" of Definition.
+	Hash string
+	// Definition holds the pinned fields as one JSON object, with keys sorted
+	// and no spacing.
+	Definition json.RawMessage
+}
+
+// Fingerprint returns the Pin for one tool from an upstream's tools/list.
+// Key order and spacing don't change it, and a missing field counts the
+// same as null.
+func Fingerprint(tool json.RawMessage) (Pin, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(tool, &fields); err != nil {
-		return "", fmt.Errorf("pinning: tool is not a JSON object: %w", err)
+		return Pin{}, fmt.Errorf("pinning: tool is not a JSON object: %w", err)
 	}
 	// A JSON null leaves fields nil, which fails the name check below.
 	var name string
 	if err := json.Unmarshal(fields["name"], &name); err != nil || name == "" {
-		return "", errors.New("pinning: tool has no name")
+		return Pin{}, errors.New("pinning: tool has no name")
 	}
 
 	pinned := make(map[string]json.RawMessage, len(pinnedFields))
@@ -42,7 +51,7 @@ func Fingerprint(tool json.RawMessage) (string, error) {
 		}
 		canon, err := canonical(raw)
 		if err != nil {
-			return "", fmt.Errorf("pinning: tool %q field %s: %w", name, key, err)
+			return Pin{}, fmt.Errorf("pinning: tool %q field %s: %w", name, key, err)
 		}
 		pinned[key] = canon
 	}
@@ -51,10 +60,10 @@ func Fingerprint(tool json.RawMessage) (string, error) {
 	// from one field to another changes the fingerprint.
 	encoded, err := json.Marshal(pinned)
 	if err != nil {
-		return "", fmt.Errorf("pinning: encode tool %q: %w", name, err)
+		return Pin{}, fmt.Errorf("pinning: encode tool %q: %w", name, err)
 	}
 	sum := sha256.Sum256(encoded)
-	return "sha256:" + hex.EncodeToString(sum[:]), nil
+	return Pin{Hash: "sha256:" + hex.EncodeToString(sum[:]), Definition: encoded}, nil
 }
 
 // canonical re-encodes a JSON value with object keys sorted and no spacing.
