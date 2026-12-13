@@ -23,10 +23,38 @@ The gateway targets MCP spec **2026-07-28** only. In this version there is no `i
 
 ## How it works today
 
-```
-client ──stdin/stdout──▶ proxy ─────┐                                                   ┌──▶ upstream "fs"     (child process)
-                                    ├──▶ audit ──▶ policy ──▶ ratelimit ──▶ router ─────┤
-client ──HTTP POST /mcp──▶ httpfront┘                                                   └──▶ upstream "github" (child process)
+![How a tool call flows through the gateway](docs/diagrams/gateway-flow.svg)
+
+The same flow as a Mermaid block, which GitHub also draws as a flowchart:
+
+```mermaid
+flowchart TD
+  A1["AI agent<br/>stdin / stdout"]:::client --> T
+  A2["AI agent<br/>HTTP POST /mcp"]:::client --> T
+  T["Transport + API key<br/>stdio or Streamable HTTP<br/>key -> agent name"]:::transport
+  T -.->|bad key| X1["Turned away<br/>401 / exit at startup"]:::refusal
+  T --> AU["Audit<br/>reserve slot, record outcome"]:::check
+  AU -.->|every call| REC[("Records<br/>audit log, metrics, traces")]:::storage
+  AU --> P["Policy<br/>tool and arguments"]:::check
+  P -.->|denied| X2["Call stopped"]:::refusal
+  P --> RL["Rate limit<br/>per agent + tool"]:::check
+  RL -.->|empty| X3["Rate limited<br/>-31029"]:::refusal
+  RL --> R["Router<br/>pick upstream by prefix"]:::router
+  R --> B["Circuit breaker<br/>one per upstream<br/>opens after 5 failures in a row"]:::resilience
+  B -.->|open| X4["Refused at once<br/>#quot;upstream unavailable#quot;<br/>tools leave tools/list"]:::refusal
+  B --> TO["Per-upstream timeout<br/>from the config, never retried"]:::resilience
+  TO -.->|too slow| X5["Error reply<br/>#quot;upstream timed out#quot;<br/>counts for the breaker"]:::refusal
+  TO --> U1 & U2
+  U1["upstream #quot;alpha#quot;<br/>tools: alpha__echo, ..."]:::upstream
+  U2["upstream #quot;beta#quot;<br/>tools: beta__echo, ..."]:::upstream
+  classDef client fill:#f3f4f6,stroke:#4b5563,color:#111827
+  classDef transport fill:#dbeafe,stroke:#1d4ed8,color:#111827
+  classDef check fill:#fef3c7,stroke:#b45309,color:#111827
+  classDef router fill:#dcfce7,stroke:#15803d,color:#111827
+  classDef resilience fill:#fce7f3,stroke:#be185d,color:#111827
+  classDef upstream fill:#ede9fe,stroke:#6d28d9,color:#111827
+  classDef storage fill:#ccfbf1,stroke:#0f766e,color:#111827
+  classDef refusal fill:#ffffff,stroke:#dc2626,color:#dc2626,stroke-dasharray:5 4
 ```
 
 One gateway process serves either stdio or HTTP, picked with the `-http` flag.
