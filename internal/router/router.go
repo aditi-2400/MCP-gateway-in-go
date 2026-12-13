@@ -14,12 +14,32 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/audit/note"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/breaker"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/jsonrpc"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/mcp"
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/pinning"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/progress"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/upstream"
 )
+
+// Reasons noted for the audit log when pinning refuses a call.
+const (
+	QuarantinedReason    = "tool quarantined: waiting for review"
+	PinCheckFailedReason = "tool could not be checked against its approved version"
+)
+
+// errPinCheck marks a failed pinning check, as opposed to a failed upstream.
+var errPinCheck = errors.New("pinning check failed")
+
+// Pins checks upstream tools against their approved versions, like
+// pinning.Checker. Tool names are the upstream's own, without the prefix.
+type Pins interface {
+	// Check returns the tools that may be shown and called.
+	Check(ctx context.Context, upstream string, tools []json.RawMessage) ([]json.RawMessage, error)
+	// Status says where a tool stood at its upstream's last check.
+	Status(upstream, tool string) pinning.Status
+}
 
 // Separator joins an upstream name and a tool name: fs__read_file.
 const Separator = "__"
@@ -55,6 +75,9 @@ type Named struct {
 type Options struct {
 	MaxPages int
 	Logger   *slog.Logger
+	// Pins, if set, hides and refuses tools that don't match their approved
+	// version. Nil means every tool an upstream lists is passed on.
+	Pins Pins
 }
 
 // Router answers client requests using several upstreams. It is safe for
@@ -64,6 +87,7 @@ type Router struct {
 	byName    map[string]Upstream
 	maxPages  int
 	logger    *slog.Logger
+	pins      Pins
 
 	// schemas caches each tool's inputSchema from the last successful
 	// tools/list of its upstream: upstream name -> prefixed tool -> schema.
@@ -119,6 +143,7 @@ func New(upstreams []Named, opts Options) (*Router, error) {
 		byName:    byName,
 		maxPages:  opts.MaxPages,
 		logger:    opts.Logger,
+		pins:      opts.Pins,
 		schemas:   make(map[string]map[string]json.RawMessage),
 	}, nil
 }
@@ -209,7 +234,7 @@ func (r *Router) listTools(ctx context.Context, params json.RawMessage) (*jsonrp
 	var wg sync.WaitGroup
 	for i, u := range r.upstreams {
 		wg.Go(func() {
-			results[i].tools, results[i].err = r.fetchTools(ctx, u.Upstream, meta)
+			results[i].tools, results[i].err = r.checkedTools(ctx, u.Name, u.Upstream, meta)
 		})
 	}
 	wg.Wait()
@@ -369,14 +394,82 @@ func (r *Router) ToolSchema(ctx context.Context, tool string, meta json.RawMessa
 		return schema, true, nil
 	}
 
-	raw, err := r.fetchTools(ctx, up, progress.Strip(meta))
+	schemas, err := r.refresh(ctx, prefix, up, meta)
 	if err != nil {
 		return nil, false, fmt.Errorf("router: list %s for tool schema: %w", prefix, err)
 	}
-	_, schemas := r.prefixTools(prefix, raw)
-	r.storeSchemas(prefix, schemas)
 	schema, found = schemas[tool]
 	return schema, found, nil
+}
+
+// checkedTools lists one upstream's tools and keeps the ones pinning lets
+// through. A pinning failure wraps errPinCheck.
+func (r *Router) checkedTools(ctx context.Context, name string, up Upstream, meta json.RawMessage) ([]json.RawMessage, error) {
+	tools, err := r.fetchTools(ctx, up, meta)
+	if err != nil || r.pins == nil {
+		return tools, err
+	}
+	passed, err := r.pins.Check(ctx, name, tools)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errPinCheck, err)
+	}
+	return passed, nil
+}
+
+// refresh lists one upstream again, updates its schema cache, and returns
+// the cached schemas by prefixed name.
+func (r *Router) refresh(ctx context.Context, name string, up Upstream, meta json.RawMessage) (map[string]json.RawMessage, error) {
+	tools, err := r.checkedTools(ctx, name, up, progress.Strip(meta))
+	if err != nil {
+		return nil, err
+	}
+	_, schemas := r.prefixTools(name, tools)
+	r.storeSchemas(name, schemas)
+	return schemas, nil
+}
+
+// checkPinned decides a call to tool on upstream name under pinning. It
+// returns a refusal to send back, or nil to let the call go on. Refusals
+// are noted as denied, so the audit log says why.
+func (r *Router) checkPinned(ctx context.Context, name string, up Upstream, tool, fullName string, meta json.RawMessage) (*jsonrpc.Message, error) {
+	status := r.pins.Status(name, tool)
+	if status == pinning.Unchecked {
+		// No list yet (or the last check failed): check now, before
+		// anything reaches the upstream.
+		_, err := r.refresh(ctx, name, up, meta)
+		switch {
+		case err != nil && ctx.Err() != nil:
+			return nil, fmt.Errorf("router: %s: %w", name, err)
+		case errors.Is(err, errPinCheck):
+			return r.pinCheckFailed(ctx, fullName, err), nil
+		case err != nil:
+			return nil, fmt.Errorf("router: %s: %w", name, err)
+		}
+		status = r.pins.Status(name, tool)
+	}
+
+	switch status {
+	case pinning.Approved:
+		return nil, nil
+	case pinning.Quarantined:
+		r.logger.Info("call refused: tool quarantined", "tool", fullName)
+		note.Deny(ctx, QuarantinedReason)
+		return errorMessage(&jsonrpc.Error{
+			Code:    jsonrpc.CodeInvalidParams,
+			Message: "Tool unavailable: " + fullName + " is waiting for review",
+		}), nil
+	case pinning.Unknown:
+		return errorMessage(&jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "Unknown tool: " + fullName}), nil
+	default:
+		// Still unchecked after a check: fail closed.
+		return r.pinCheckFailed(ctx, fullName, fmt.Errorf("status %v after a check", status)), nil
+	}
+}
+
+func (r *Router) pinCheckFailed(ctx context.Context, tool string, err error) *jsonrpc.Message {
+	r.logger.Warn("call refused: tool could not be checked", "tool", tool, "error", err)
+	note.Deny(ctx, PinCheckFailedReason)
+	return errorMessage(&jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "Tool unavailable: could not check " + tool})
 }
 
 // callTool sends a tools/call to the upstream named by the tool's prefix,
@@ -399,6 +492,11 @@ func (r *Router) callTool(ctx context.Context, params json.RawMessage) (*jsonrpc
 	up, known := r.byName[prefix]
 	if !found || !known || tool == "" {
 		return errorMessage(&jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "Unknown tool: " + name}), nil
+	}
+	if r.pins != nil {
+		if refusal, err := r.checkPinned(ctx, prefix, up, tool, name, fields["_meta"]); refusal != nil || err != nil {
+			return refusal, err
+		}
 	}
 
 	encodedTool, err := json.Marshal(tool)

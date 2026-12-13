@@ -21,6 +21,35 @@ const (
 	ReasonNew Reason = "new"
 )
 
+// Status is where one tool stands after its upstream's last check.
+type Status int
+
+const (
+	// Unchecked means the upstream has no check result yet, or its last
+	// check failed. Run a check before deciding.
+	Unchecked Status = iota
+	// Approved tools match their approved version and may be called.
+	Approved
+	// Quarantined tools wait for a person to approve them.
+	Quarantined
+	// Unknown tools were not in the upstream's last tools/list.
+	Unknown
+)
+
+func (s Status) String() string {
+	switch s {
+	case Unchecked:
+		return "unchecked"
+	case Approved:
+		return "approved"
+	case Quarantined:
+		return "quarantined"
+	case Unknown:
+		return "unknown"
+	}
+	return fmt.Sprintf("Status(%d)", int(s))
+}
+
 // CheckerOptions are optional parts of a Checker.
 type CheckerOptions struct {
 	// TrustOnFirstUse names upstreams whose tools are approved without review
@@ -47,10 +76,11 @@ type Checker struct {
 	logger          *slog.Logger
 	onQuarantine    func(upstream, tool string, reason Reason)
 
-	// allowed holds, per upstream, the tools that passed its last check.
-	// Calls read it, so they never wait for the store.
-	mu      sync.RWMutex
-	allowed map[string]map[string]bool
+	// statuses holds, per upstream, each tool's Status from its last check
+	// (Approved or Quarantined). Calls read it, so they never wait for the
+	// store.
+	mu       sync.RWMutex
+	statuses map[string]map[string]Status
 }
 
 // NewChecker returns a Checker that keeps pins in store.
@@ -70,18 +100,23 @@ func NewChecker(store Store, opts CheckerOptions) (*Checker, error) {
 		now:             opts.Now,
 		logger:          opts.Logger,
 		onQuarantine:    opts.OnQuarantine,
-		allowed:         map[string]map[string]bool{},
+		statuses:        map[string]map[string]Status{},
 	}, nil
 }
 
-// Allowed reports whether tool (the upstream's own name) passed the last
-// check of upstream. checked is false if upstream has no check result yet,
-// so the caller can run one before deciding.
-func (c *Checker) Allowed(upstream, tool string) (allowed, checked bool) {
+// Status says where tool (the upstream's own name) stood at the last check
+// of upstream.
+func (c *Checker) Status(upstream, tool string) Status {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	tools, checked := c.allowed[upstream]
-	return tools[tool], checked
+	tools, checked := c.statuses[upstream]
+	if !checked {
+		return Unchecked
+	}
+	if s, ok := tools[tool]; ok {
+		return s
+	}
+	return Unknown
 }
 
 // Check takes one upstream's tools from tools/list, with the upstream's own
@@ -98,12 +133,12 @@ func (c *Checker) Check(ctx context.Context, upstream string, tools []json.RawMe
 	defer func() {
 		if err != nil && ctx.Err() == nil {
 			c.mu.Lock()
-			delete(c.allowed, upstream)
+			delete(c.statuses, upstream)
 			c.mu.Unlock()
 		}
 	}()
 
-	names, pins, raws := fingerprintAll(tools)
+	names, pins, raws := c.fingerprintAll(upstream, tools)
 
 	known, records, err := c.store.Load(ctx, upstream)
 	if err != nil {
@@ -118,7 +153,7 @@ func (c *Checker) Check(ctx context.Context, upstream string, tools []json.RawMe
 		switch err := c.store.Trust(ctx, upstream, approve, c.now()); {
 		case err == nil && trustAll:
 			c.logger.Info("upstream trusted on first sight", "upstream", upstream, "tools", len(pins))
-			c.setAllowed(upstream, names)
+			c.setStatuses(upstream, names, nil)
 			return raws, nil
 		case err == nil:
 			// records is empty, so the loop below quarantines every tool.
@@ -134,20 +169,21 @@ func (c *Checker) Check(ctx context.Context, upstream string, tools []json.RawMe
 		}
 	}
 
-	var allowed []string
+	var approved, quarantined []string
 	for i, name := range names {
 		pin := pins[name]
 		record := records[name] // zero for a tool never seen: nothing approved
 		if record.Approved != nil && record.Approved.Hash == pin.Hash {
-			allowed = append(allowed, name)
+			approved = append(approved, name)
 			passed = append(passed, raws[i])
 			continue
 		}
 		if err := c.quarantine(ctx, upstream, name, pin, record); err != nil {
 			return nil, err
 		}
+		quarantined = append(quarantined, name)
 	}
-	c.setAllowed(upstream, allowed)
+	c.setStatuses(upstream, approved, quarantined)
 	return passed, nil
 }
 
@@ -178,24 +214,28 @@ func (c *Checker) alert(upstream, tool string, reason Reason) {
 	}
 }
 
-func (c *Checker) setAllowed(upstream string, names []string) {
-	set := make(map[string]bool, len(names))
-	for _, name := range names {
-		set[name] = true
+func (c *Checker) setStatuses(upstream string, approved, quarantined []string) {
+	statuses := make(map[string]Status, len(approved)+len(quarantined))
+	for _, name := range approved {
+		statuses[name] = Approved
+	}
+	for _, name := range quarantined {
+		statuses[name] = Quarantined
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.allowed[upstream] = set
+	c.statuses[upstream] = statuses
 }
 
 // fingerprintAll returns the names in order, each name's Pin, and each
-// kept tool's raw JSON. Malformed tools and repeated names are dropped, the
-// same way the router keeps the first of a repeated name.
-func fingerprintAll(tools []json.RawMessage) (names []string, pins map[string]Pin, raws []json.RawMessage) {
+// kept tool's raw JSON. Malformed tools and repeated names are dropped with
+// a warning, the same way the router keeps the first of a repeated name.
+func (c *Checker) fingerprintAll(upstream string, tools []json.RawMessage) (names []string, pins map[string]Pin, raws []json.RawMessage) {
 	pins = make(map[string]Pin, len(tools))
-	for _, raw := range tools {
+	for i, raw := range tools {
 		pin, err := Fingerprint(raw)
 		if err != nil {
+			c.logger.Warn("skipping malformed tool", "upstream", upstream, "index", i, "error", err)
 			continue
 		}
 		var named struct {
@@ -205,6 +245,7 @@ func fingerprintAll(tools []json.RawMessage) (names []string, pins map[string]Pi
 			continue
 		}
 		if _, seen := pins[named.Name]; seen {
+			c.logger.Warn("skipping duplicate tool", "upstream", upstream, "tool", named.Name)
 			continue
 		}
 		pins[named.Name] = pin

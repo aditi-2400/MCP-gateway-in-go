@@ -79,14 +79,10 @@ func (f checkerFixture) check(t *testing.T, upstream string, tools ...string) []
 	return namesOf(t, passed)
 }
 
-func (f checkerFixture) wantAllowed(t *testing.T, upstream, tool string, want bool) {
+func (f checkerFixture) wantStatus(t *testing.T, upstream, tool string, want Status) {
 	t.Helper()
-	allowed, checked := f.c.Allowed(upstream, tool)
-	if !checked {
-		t.Errorf("Allowed(%s, %s): upstream not checked", upstream, tool)
-	}
-	if allowed != want {
-		t.Errorf("Allowed(%s, %s) = %v, want %v", upstream, tool, allowed, want)
+	if got := f.c.Status(upstream, tool); got != want {
+		t.Errorf("Status(%s, %s) = %v, want %v", upstream, tool, got, want)
 	}
 }
 
@@ -95,8 +91,8 @@ func TestCheckerTrustsNewUpstream(t *testing.T) {
 	if got := f.check(t, "fs", readV1, writeV1); !slices.Equal(got, []string{"read", "write"}) {
 		t.Errorf("first check passed %v, want read and write", got)
 	}
-	f.wantAllowed(t, "fs", "read", true)
-	f.wantAllowed(t, "fs", "write", true)
+	f.wantStatus(t, "fs", "read", Approved)
+	f.wantStatus(t, "fs", "write", Approved)
 	if known, tools := mustLoad(t, f.store, "fs"); !known || len(tools) != 2 {
 		t.Errorf("store after first check: known %v, %d tools", known, len(tools))
 	}
@@ -124,8 +120,8 @@ func TestCheckerQuarantinesChangedTool(t *testing.T) {
 	if got := f.check(t, "fs", readV2, writeV1); !slices.Equal(got, []string{"write"}) {
 		t.Errorf("after read changed, passed %v, want only write", got)
 	}
-	f.wantAllowed(t, "fs", "read", false)
-	f.wantAllowed(t, "fs", "write", true)
+	f.wantStatus(t, "fs", "read", Quarantined)
+	f.wantStatus(t, "fs", "write", Approved)
 	if want := []alert{{"fs", "read", ReasonChanged}}; !slices.Equal(*f.alerts, want) {
 		t.Errorf("alerts = %v, want %v", *f.alerts, want)
 	}
@@ -158,7 +154,7 @@ func TestCheckerQuarantinesNewTool(t *testing.T) {
 	if got := f.check(t, "fs", readV1, newTool); !slices.Equal(got, []string{"read"}) {
 		t.Errorf("passed %v, want only read", got)
 	}
-	f.wantAllowed(t, "fs", "upload", false)
+	f.wantStatus(t, "fs", "upload", Quarantined)
 	if want := []alert{{"fs", "upload", ReasonNew}}; !slices.Equal(*f.alerts, want) {
 		t.Errorf("alerts = %v, want %v", *f.alerts, want)
 	}
@@ -174,7 +170,7 @@ func TestCheckerAfterApproval(t *testing.T) {
 	if got := f.check(t, "fs", readV2); !slices.Equal(got, []string{"read"}) {
 		t.Errorf("approved tool not passed: %v", got)
 	}
-	f.wantAllowed(t, "fs", "read", true)
+	f.wantStatus(t, "fs", "read", Approved)
 }
 
 // A tool that goes back to its approved version passes again. The pending
@@ -186,7 +182,7 @@ func TestCheckerToolChangedBack(t *testing.T) {
 	if got := f.check(t, "fs", readV1); !slices.Equal(got, []string{"read"}) {
 		t.Errorf("tool back at its approved version not passed: %v", got)
 	}
-	f.wantAllowed(t, "fs", "read", true)
+	f.wantStatus(t, "fs", "read", Approved)
 	if _, tools := mustLoad(t, f.store, "fs"); tools["read"].Pending == nil {
 		t.Error("pending version was dropped; the change should stay visible")
 	}
@@ -196,7 +192,7 @@ func TestCheckerToolRemoved(t *testing.T) {
 	f := newChecker(t, NewMemoryStore(), "fs")
 	f.check(t, "fs", readV1, writeV1)
 	f.check(t, "fs", readV1)
-	f.wantAllowed(t, "fs", "write", false)
+	f.wantStatus(t, "fs", "write", Unknown)
 }
 
 func TestCheckerSkipsMalformedAndDuplicateTools(t *testing.T) {
@@ -210,17 +206,17 @@ func TestCheckerSkipsMalformedAndDuplicateTools(t *testing.T) {
 	if v1 := pinOf(t, readV1); len(tools) != 1 || !samePin(tools["read"].Approved, &v1) {
 		t.Errorf("store = %+v, want only the first read", tools)
 	}
+	if logs := f.logs.String(); strings.Count(logs, "skipping malformed tool") != 2 || !strings.Contains(logs, "skipping duplicate tool") {
+		t.Errorf("dropped tools should be logged:\n%s", logs)
+	}
 }
 
 func TestCheckerUncheckedUpstream(t *testing.T) {
 	f := newChecker(t, NewMemoryStore(), "fs")
-	if allowed, checked := f.c.Allowed("fs", "read"); allowed || checked {
-		t.Errorf("Allowed before any check = %v, %v; want false, false", allowed, checked)
-	}
+	f.wantStatus(t, "fs", "read", Unchecked)
 	f.check(t, "fs", readV1)
-	if allowed, checked := f.c.Allowed("db", "read"); allowed || checked {
-		t.Errorf("Allowed for another upstream = %v, %v; want false, false", allowed, checked)
-	}
+	f.wantStatus(t, "db", "read", Unchecked)
+	f.wantStatus(t, "fs", "nope", Unknown)
 }
 
 // brokenStore fails the chosen operation.
@@ -266,9 +262,7 @@ func TestCheckerFailsClosed(t *testing.T) {
 			if !errors.Is(err, errBroken) || passed != nil {
 				t.Fatalf("Check = %v, %v; want nil and the store error", passed, err)
 			}
-			if allowed, checked := f.c.Allowed("fs", "write"); allowed || checked {
-				t.Errorf("Allowed after a store error = %v, %v; want false, false", allowed, checked)
-			}
+			f.wantStatus(t, "fs", "write", Unchecked)
 		})
 	}
 }
@@ -286,7 +280,7 @@ func TestCheckerCancelledCheckKeepsLastResult(t *testing.T) {
 	if _, err := f.c.Check(ctx, "fs", toolsOf(readV1)); err == nil {
 		t.Fatal("Check with a failing store returned no error")
 	}
-	f.wantAllowed(t, "fs", "read", true)
+	f.wantStatus(t, "fs", "read", Approved)
 }
 
 // raceStore acts as if another gateway sharing the file trusted the
@@ -315,7 +309,7 @@ func TestCheckerLosesTrustRace(t *testing.T) {
 	if got := f.check(t, "fs", readV2); len(got) != 0 {
 		t.Errorf("passed %v after losing the trust race, want nothing", got)
 	}
-	f.wantAllowed(t, "fs", "read", false)
+	f.wantStatus(t, "fs", "read", Quarantined)
 	if want := []alert{{"fs", "read", ReasonChanged}}; !slices.Equal(*f.alerts, want) {
 		t.Errorf("alerts = %v, want %v", *f.alerts, want)
 	}
@@ -343,10 +337,10 @@ func TestCheckerConcurrentUse(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		wg.Go(func() { f.c.Allowed("fs", "write") })
+		wg.Go(func() { f.c.Status("fs", "write") })
 	}
 	wg.Wait()
-	f.wantAllowed(t, "fs", "write", true)
+	f.wantStatus(t, "fs", "write", Approved)
 }
 
 // By default a new upstream's tools all wait for a person, so a server that
@@ -356,8 +350,8 @@ func TestCheckerReviewFirstByDefault(t *testing.T) {
 	if got := f.check(t, "gh", readV1, writeV1); len(got) != 0 {
 		t.Errorf("first sight of a review-first upstream passed %v, want nothing", got)
 	}
-	f.wantAllowed(t, "gh", "read", false)
-	f.wantAllowed(t, "gh", "write", false)
+	f.wantStatus(t, "gh", "read", Quarantined)
+	f.wantStatus(t, "gh", "write", Quarantined)
 	want := []alert{{"gh", "read", ReasonNew}, {"gh", "write", ReasonNew}}
 	if !slices.Equal(*f.alerts, want) {
 		t.Errorf("alerts = %v, want %v", *f.alerts, want)
@@ -393,5 +387,15 @@ func TestCheckerReviewFirstWithNoTools(t *testing.T) {
 	}
 	if got := f.check(t, "gh", newTool); len(got) != 0 {
 		t.Errorf("a later tool passed %v, want it quarantined", got)
+	}
+}
+
+func TestStatusString(t *testing.T) {
+	for status, want := range map[Status]string{
+		Unchecked: "unchecked", Approved: "approved", Quarantined: "quarantined", Unknown: "unknown", Status(9): "Status(9)",
+	} {
+		if got := status.String(); got != want {
+			t.Errorf("%d.String() = %q, want %q", int(status), got, want)
+		}
 	}
 }
