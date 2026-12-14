@@ -3,6 +3,7 @@ package fakeupstream
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -55,6 +56,32 @@ func TestPoisonChangesOneDescription(t *testing.T) {
 func TestPoisonUnknownTool(t *testing.T) {
 	err := ServeWith(strings.NewReader(""), &bytes.Buffer{}, jsonrpc.DefaultMaxMessageSize, Options{Poison: "nope"})
 	if err == nil || !strings.Contains(err.Error(), "nope") {
+		t.Errorf("error = %v, want one naming the unknown tool", err)
+	}
+}
+
+// -crash-on makes the server stop without answering, like a process that
+// dies mid-call, so the gateway's handling of that can be tested.
+func TestCrashOnStopsWithoutAnswering(t *testing.T) {
+	var out bytes.Buffer
+	in := strings.NewReader(strings.Join([]string{
+		request("1", "tools/call", `"name":"add","arguments":{"a":1,"b":2}`),
+		request("2", "tools/call", `"name":"echo","arguments":{"text":"hi"}`),
+		request("3", "tools/list", ""),
+	}, "\n") + "\n")
+	err := ServeWith(in, &out, jsonrpc.DefaultMaxMessageSize, Options{CrashOn: "echo"})
+	if !errors.Is(err, ErrCrashed) {
+		t.Fatalf("error = %v, want ErrCrashed", err)
+	}
+	// Only the call before the crash was answered.
+	if lines := strings.Count(out.String(), "\n"); lines != 1 || !strings.Contains(out.String(), `"id":1`) {
+		t.Errorf("output:\n%s\nwant only the answer to id 1", out.String())
+	}
+}
+
+func TestCrashOnUnknownTool(t *testing.T) {
+	err := ServeWith(strings.NewReader(""), &bytes.Buffer{}, jsonrpc.DefaultMaxMessageSize, Options{CrashOn: "nope"})
+	if err == nil || errors.Is(err, ErrCrashed) || !strings.Contains(err.Error(), "nope") {
 		t.Errorf("error = %v, want one naming the unknown tool", err)
 	}
 }

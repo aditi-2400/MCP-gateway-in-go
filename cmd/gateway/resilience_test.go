@@ -1,0 +1,154 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/jsonrpc"
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/upstream"
+)
+
+func toolCall(id, tool, args string) string {
+	return `{"jsonrpc":"2.0","id":` + id + `,"method":"tools/call","params":{"name":"` + tool + `","arguments":` + args + `,` + validMeta + `}}`
+}
+
+// auditOutcome returns the decision and status of the only audit row for tool.
+func auditOutcome(t *testing.T, cfg, tool string) (decision, status string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", auditDBFor(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.QueryRow(`SELECT decision, status FROM audit_log WHERE tool = ?`, tool).Scan(&decision, &status); err != nil {
+		t.Fatalf("audit row for %s: %v", tool, err)
+	}
+	return decision, status
+}
+
+func wantUpstreamUnavailable(t *testing.T, resp *jsonrpc.Message) {
+	t.Helper()
+	if resp.Error == nil || resp.Error.Code != jsonrpc.CodeInternalError || resp.Error.Message != "upstream unavailable" {
+		t.Fatalf("reply: result %s, error %v; want -32603 upstream unavailable", resp.Result, resp.Error)
+	}
+}
+
+// A hung upstream only holds up its own calls. Another upstream answers at
+// once while it hangs, and the hung call ends at its upstream's timeout.
+func TestHungUpstreamDoesNotBlockOthers(t *testing.T) {
+	cfg := writeConfig(t,
+		upstreamEntry{name: "slow", command: fakeUpstreamBin, timeout: "500ms"},
+		upstreamEntry{name: "fast", command: fakeUpstreamBin},
+	)
+	g := startGateway(t, context.Background(), "-config", cfg)
+
+	start := time.Now()
+	g.send(toolCall("1", "slow__sleep", `{"ms":3000}`))
+	g.send(toolCall("2", "fast__echo", `{"text":"hi"}`))
+
+	first := g.next()
+	if first.ID == nil || first.ID.String() != "2" || first.Error != nil {
+		t.Fatalf("first reply: id %v, error %v; want fast__echo's answer", first.ID, first.Error)
+	}
+	if took := time.Since(start); took >= 400*time.Millisecond {
+		t.Errorf("fast__echo took %v while slow hung, want it at once", took)
+	}
+
+	second := g.next()
+	took := time.Since(start)
+	if second.Error == nil || second.Error.Message != "upstream timed out" {
+		t.Fatalf("hung call: result %s, error %v; want upstream timed out", second.Result, second.Error)
+	}
+	if took < 500*time.Millisecond || took > 2*time.Second {
+		t.Errorf("hung call ended after %v, want about the 500ms timeout", took)
+	}
+	stopGateway(t, g)
+}
+
+// The client leaves while a call hangs, and the upstream doesn't stop when
+// its stdin closes either. The hung call still gets its reply and its audit
+// row, and the gateway still stops: the upstream gets SIGTERM after the
+// shutdown grace period. run() reports that, so the exit code (1) tells an
+// operator an upstream had to be stopped by force.
+func TestShutdownWhileAnUpstreamHangs(t *testing.T) {
+	cfg := writeConfig(t, upstreamEntry{name: "slow", command: fakeUpstreamBin, timeout: "300ms"})
+	g := startGateway(t, context.Background(), "-config", cfg)
+
+	start := time.Now()
+	g.send(toolCall("1", "slow__sleep", `{"ms":10000}`))
+	g.in.Close() // the client is done, with the call still running
+
+	if resp := g.next(); resp.Error == nil || resp.Error.Message != "upstream timed out" {
+		t.Fatalf("hung call: result %s, error %v; want upstream timed out", resp.Result, resp.Error)
+	}
+
+	// The fake sleeps for 10s and only notices its closed stdin after that,
+	// so the gateway has to escalate. Allow the 5s grace period and some.
+	limit := upstream.DefaultShutdownTimeout + 3*time.Second
+	select {
+	case err := <-g.done:
+		if err == nil || !strings.Contains(err.Error(), "did not exit after stdin was closed") || !strings.Contains(err.Error(), "terminated") {
+			t.Fatalf("run() error = %v, want the forced stop of slow reported\nstderr:\n%s", err, g.stderr)
+		}
+	case <-time.After(limit):
+		t.Fatalf("gateway still running %v after the client left", limit)
+	}
+	if took := time.Since(start); took >= 10*time.Second {
+		t.Errorf("shutdown took %v, as long as the hung call itself", took)
+	}
+	if decision, status := auditOutcome(t, cfg, "slow__sleep"); decision != "allowed" || status != "no_response" {
+		t.Errorf("audit row = %s, %s; want allowed, no_response", decision, status)
+	}
+}
+
+// An upstream that dies mid-call: the caller gets an error reply (not
+// silence), the call is in the audit log, and the gateway stops, naming the
+// upstream, as it does today for any upstream that exits.
+func TestUpstreamCrashMidCall(t *testing.T) {
+	cfg := writeConfig(t,
+		upstreamEntry{name: "crashy", command: fakeUpstreamBin, args: []string{"-crash-on", "echo"}},
+		upstreamEntry{name: "fast", command: fakeUpstreamBin},
+	)
+	g := startGateway(t, context.Background(), "-config", cfg)
+
+	g.send(toolCall("1", "crashy__add", `{"a":1,"b":2}`))
+	if resp := g.next(); resp.Error != nil {
+		t.Fatalf("call before the crash: %v", resp.Error)
+	}
+	g.send(toolCall("2", "crashy__echo", `{"text":"hi"}`))
+	wantUpstreamUnavailable(t, g.next())
+
+	err := g.wait()
+	if !errors.Is(err, errUpstreamExited) || !strings.Contains(err.Error(), `"crashy"`) {
+		t.Fatalf("run() error = %v, want errUpstreamExited naming crashy", err)
+	}
+	if decision, status := auditOutcome(t, cfg, "crashy__echo"); decision != "allowed" || status != "no_response" {
+		t.Errorf("audit row = %s, %s; want allowed, no_response", decision, status)
+	}
+}
+
+// Over HTTP the server shuts down when an upstream dies, but it first lets
+// the request that was waiting on it get its reply.
+func TestUpstreamCrashMidCallOverHTTP(t *testing.T) {
+	cfg := writeConfig(t, upstreamEntry{name: "crashy", command: fakeUpstreamBin, args: []string{"-crash-on", "echo"}})
+	g := startGateway(t, context.Background(), "-config", cfg, "-http", "127.0.0.1:0")
+	url := waitForHTTP(t, g.stderr)
+
+	status, resp := postMCP(t, url, "tools/call", "crashy__echo", toolCall("1", "crashy__echo", `{"text":"hi"}`))
+	if status != http.StatusOK {
+		t.Errorf("HTTP status %d, want 200 with a JSON-RPC error", status)
+	}
+	wantUpstreamUnavailable(t, resp)
+
+	if err := g.wait(); !errors.Is(err, errUpstreamExited) {
+		t.Fatalf("run() error = %v, want errUpstreamExited", err)
+	}
+	if decision, status := auditOutcome(t, cfg, "crashy__echo"); decision != "allowed" || status != "no_response" {
+		t.Errorf("audit row = %s, %s; want allowed, no_response", decision, status)
+	}
+}

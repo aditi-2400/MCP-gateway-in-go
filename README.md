@@ -459,7 +459,7 @@ To run it yourself, close busy programs and run `make bench`. It takes several m
 - If an upstream stops reading its stdin, a write to it can block the caller.
 - Killing an upstream does not kill processes it started itself (no process groups yet).
 - Upstreams inherit the gateway's environment variables.
-- If an upstream exits while running, the gateway exits too. There is no reconnect yet.
+- If an upstream exits while running, the gateway exits too (exit code 1, naming the upstream). There is no reconnect yet. Calls already in flight still get their replies first, over both stdio and HTTP; a call that was waiting on the dead upstream gets `-32603` "upstream unavailable".
 - Upstreams are started one after another, so startup time adds up with many upstreams.
 - A slow HTTP or stdio client can hold up an upstream's notifications, since they are written on that upstream's read loop.
 - The gateway doesn't support `subscriptions/listen` yet, so list-changed notifications don't reach clients.

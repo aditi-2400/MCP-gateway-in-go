@@ -549,17 +549,13 @@ func breakerSettings(u config.Upstream) breaker.Settings {
 // serve runs the proxy until the client is done, ctx is cancelled, or an
 // upstream exits. Without the upstream watch, a dead upstream would leave the
 // client connected to a gateway that can no longer reach some of its tools.
+// When an upstream exits, requests already in flight still get their replies
+// (a call to the dead upstream gets "upstream unavailable"), the way the HTTP
+// server finishes its requests before shutting down.
 func serve(ctx context.Context, p *proxy.Proxy, group *upstream.Group, stdin io.Reader, stdout io.Writer) error {
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-
-	go func() {
-		select {
-		case <-group.Done():
-			cancel(fmt.Errorf("%w: %w", errUpstreamExited, group.Err()))
-		case <-ctx.Done():
-		}
-	}()
-
-	return p.Serve(ctx, stdin, stdout)
+	err := p.ServeUntil(ctx, stdin, stdout, group.Done())
+	if errors.Is(err, proxy.ErrStopped) {
+		return fmt.Errorf("%w: %w", errUpstreamExited, group.Err())
+	}
+	return err
 }

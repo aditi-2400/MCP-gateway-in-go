@@ -57,12 +57,18 @@ type client struct {
 
 func startProxy(t *testing.T, p *Proxy, ctx context.Context) *client {
 	t.Helper()
+	return startProxyUntil(t, p, ctx, nil)
+}
+
+// startProxyUntil runs ServeUntil with the stop channel.
+func startProxyUntil(t *testing.T, p *Proxy, ctx context.Context, stop <-chan struct{}) *client {
+	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	c := &client{t: t, in: inW, responses: make(chan *jsonrpc.Message, 16), served: make(chan error, 1)}
 
 	go func() {
-		c.served <- p.Serve(ctx, inR, outW)
+		c.served <- p.ServeUntil(ctx, inR, outW, stop)
 		outW.Close()
 	}()
 	go func() {
@@ -370,6 +376,51 @@ func TestClientEOFWaitsForInFlightReplies(t *testing.T) {
 	}
 	if err := c.waitServed(); err != nil {
 		t.Fatalf("Serve() error = %v, want nil on client EOF", err)
+	}
+}
+
+// When the gateway stops the session (an upstream exited), a request
+// already in flight still gets its reply, the way it does on client EOF.
+// Without this, a call waiting on the dead upstream could get no reply.
+func TestStopLetsInFlightRequestsReply(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	up := &fakeUpstream{call: func(ctx context.Context, _ string, _ json.RawMessage) (*jsonrpc.Message, error) {
+		started <- struct{}{}
+		select {
+		case <-release:
+			return nil, errors.New("connection closed")
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}}
+	stop := make(chan struct{})
+	c := startProxyUntil(t, New(up, Options{}), context.Background(), stop)
+
+	c.send(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}`)
+	wait(t, started, "call to start")
+	close(stop)
+
+	select {
+	case err := <-c.served:
+		t.Fatalf("ServeUntil returned %v right after stop, want it to wait for the call", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	// A request after the stop is not handled. Sent from a goroutine, since
+	// nothing may be reading the pipe any more.
+	go io.WriteString(c.in, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{}}`+"\n")
+	close(release)
+
+	if resp := c.next(); resp.Error == nil || *resp.ID != jsonrpc.NewIntID(1) || resp.Error.Code != jsonrpc.CodeInternalError {
+		t.Fatalf("response = %+v, want an error reply for id 1", resp)
+	}
+	if err := c.waitServed(); !errors.Is(err, ErrStopped) {
+		t.Fatalf("ServeUntil error = %v, want ErrStopped", err)
+	}
+	select {
+	case <-started:
+		t.Error("a request sent after the stop reached the upstream")
+	default:
 	}
 }
 
