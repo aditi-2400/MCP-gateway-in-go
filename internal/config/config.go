@@ -51,6 +51,22 @@ type Upstream struct {
 	// Breaker overrides the circuit breaker defaults. Every upstream has a
 	// breaker; fields left out keep their defaults.
 	Breaker *Breaker `yaml:"breaker"`
+	// Pinning changes how this upstream's tools are pinned. Nil keeps the
+	// default: every tool waits for review the first time it is seen.
+	Pinning *Pinning `yaml:"pinning"`
+}
+
+// Pinning holds the tool pinning settings for one upstream.
+type Pinning struct {
+	// TrustOnFirstUse approves the upstream's tools without review the first
+	// time the gateway sees it. Meant for tests and local dev servers; a
+	// server that is already compromised then gets approved.
+	TrustOnFirstUse bool `yaml:"trust_on_first_use"`
+}
+
+// TrustOnFirstUse reports whether u skips review the first time it is seen.
+func (u Upstream) TrustOnFirstUse() bool {
+	return u.Pinning != nil && u.Pinning.TrustOnFirstUse
 }
 
 // Breaker holds the circuit breaker settings for one upstream. Nil fields

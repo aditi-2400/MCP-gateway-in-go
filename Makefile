@@ -36,7 +36,7 @@ check: fmt-check vet test
 # bin/run.yaml), so the key never hits disk.
 run: build
 	go build -o $(BIN_DIR)/fakeupstream ./testdata/fakeupstream
-	@printf 'upstreams:\n  - name: fake\n    command: ./bin/fakeupstream\nagents:\n' > $(BIN_DIR)/run.yaml
+	@printf 'upstreams:\n  - name: fake\n    command: ./bin/fakeupstream\n    pinning: {trust_on_first_use: true}\nagents:\n' > $(BIN_DIR)/run.yaml
 	@printf 'roles:\n  all:\n    allow:\n      - tool: fake__*\nagents:\n  dev: [all]\nlimits:\n  default: { rate: 60/minute, burst: 10 }\n' > $(BIN_DIR)/run-policy.yaml
 	@MCP_GATEWAY_API_KEY="$$($(GATEWAY) keygen -agent dev 2>>$(BIN_DIR)/run.yaml)" $(GATEWAY) -config $(BIN_DIR)/run.yaml -policy $(BIN_DIR)/run-policy.yaml -audit-db $(BIN_DIR)/audit.db
 

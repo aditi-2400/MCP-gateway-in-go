@@ -12,6 +12,7 @@ import (
 
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/audit"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/breaker"
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/pinning"
 )
 
 func newTestMetrics() *Metrics {
@@ -73,19 +74,22 @@ func TestLabelsStayBounded(t *testing.T) {
 
 func TestDenialReason(t *testing.T) {
 	tests := []struct {
-		d    audit.Decision
-		s    audit.Status
-		want string
+		d      audit.Decision
+		s      audit.Status
+		reason string
+		want   string
 	}{
-		{audit.Allowed, audit.StatusOK, ""},
-		{audit.Allowed, audit.StatusToolError, ""}, // the tool failed; the gateway didn't refuse
-		{audit.Denied, audit.StatusToolError, "arguments"},
-		{audit.Denied, audit.StatusRPCError, "tool"},
-		{audit.RateLimited, audit.StatusRPCError, "rate_limited"},
+		{audit.Allowed, audit.StatusOK, "", ""},
+		{audit.Allowed, audit.StatusToolError, "", ""}, // the tool failed; the gateway didn't refuse
+		{audit.Denied, audit.StatusToolError, "", "arguments"},
+		{audit.Denied, audit.StatusRPCError, "", "tool"},
+		{audit.RateLimited, audit.StatusRPCError, "", "rate_limited"},
+		{audit.Denied, audit.StatusRPCError, pinning.QuarantinedReason, "pinning"},
+		{audit.Denied, audit.StatusRPCError, pinning.CheckFailedReason, "pinning"},
 	}
 	for _, tt := range tests {
-		if got := denialReason(audit.Entry{Decision: tt.d, Status: tt.s}); got != tt.want {
-			t.Errorf("denialReason(%s, %s) = %q, want %q", tt.d, tt.s, got, tt.want)
+		if got := denialReason(audit.Entry{Decision: tt.d, Status: tt.s, Reason: tt.reason}); got != tt.want {
+			t.Errorf("denialReason(%s, %s, %q) = %q, want %q", tt.d, tt.s, tt.reason, got, tt.want)
 		}
 	}
 }
@@ -175,5 +179,24 @@ func TestBreakerMetrics(t *testing.T) {
 		`mcpgw_upstream_breaker_opened_total{upstream="github"} 1`,
 		`mcpgw_upstream_breaker_refused_total{upstream="github"} 2`,
 		`mcpgw_upstream_breaker_refused_total{upstream="fs"} 0`,
+	)
+}
+
+func TestQuarantineMetrics(t *testing.T) {
+	m := newTestMetrics()
+	m.WatchPinning([]string{"github", "fs"})
+	wantLines(t, scrapeText(t, m),
+		`mcpgw_tool_quarantined_total{reason="changed",upstream="github"} 0`,
+		`mcpgw_tool_quarantined_total{reason="new",upstream="github"} 0`,
+		`mcpgw_tool_quarantined_total{reason="changed",upstream="fs"} 0`,
+		`mcpgw_tool_quarantined_total{reason="new",upstream="fs"} 0`,
+	)
+	m.ToolQuarantined("github", pinning.ReasonChanged)
+	m.ToolQuarantined("fs", pinning.ReasonNew)
+	m.ToolQuarantined("fs", pinning.ReasonNew)
+	wantLines(t, scrapeText(t, m),
+		`mcpgw_tool_quarantined_total{reason="changed",upstream="github"} 1`,
+		`mcpgw_tool_quarantined_total{reason="new",upstream="github"} 0`,
+		`mcpgw_tool_quarantined_total{reason="new",upstream="fs"} 2`,
 	)
 }

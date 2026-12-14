@@ -76,7 +76,9 @@ func WriteGatewayFiles(dir, upstreamPath, keyHash, policyName string) ([]string,
 	if !ok {
 		return nil, fmt.Errorf("unknown policy %q, want one of %v", policyName, Policies)
 	}
-	config := fmt.Sprintf("upstreams:\n  - name: %s\n    command: %q\nagents:\n  - name: %s\n    key_sha256: %s\n",
+	// The fake upstream is trusted on first use, as for a local dev server,
+	// so a fresh audit database doesn't need an approval step first.
+	config := fmt.Sprintf("upstreams:\n  - name: %s\n    command: %q\n    pinning: {trust_on_first_use: true}\nagents:\n  - name: %s\n    key_sha256: %s\n",
 		UpstreamName, upstreamPath, Agent, keyHash)
 
 	configPath := filepath.Join(dir, "gateway.yaml")

@@ -122,8 +122,8 @@ func TestPinnedCallRefusesQuarantinedTool(t *testing.T) {
 	if !strings.Contains(resp.Error.Message, "fs__read") || !strings.Contains(resp.Error.Message, "waiting for review") {
 		t.Errorf("message = %q, want it to name the tool and say it waits for review", resp.Error.Message)
 	}
-	if noted.Decision != note.Denied || noted.Reason != QuarantinedReason {
-		t.Errorf("noted %+v, want denied with %q", noted, QuarantinedReason)
+	if noted.Decision != note.Denied || noted.Reason != pinning.QuarantinedReason {
+		t.Errorf("noted %+v, want denied with %q", noted, pinning.QuarantinedReason)
 	}
 	if fs.gotToolsCall() {
 		t.Error("a quarantined tool's call reached the upstream")
@@ -171,7 +171,7 @@ func TestPinnedCallUnknownTool(t *testing.T) {
 	if !strings.HasPrefix(resp.Error.Message, "Unknown tool: fs__nope") {
 		t.Errorf("message = %q, want Unknown tool", resp.Error.Message)
 	}
-	if noted.Reason == QuarantinedReason || fs.gotToolsCall() {
+	if noted.Reason == pinning.QuarantinedReason || fs.gotToolsCall() {
 		t.Errorf("unknown tool: noted %+v, upstream calls %v", noted, fs.calls())
 	}
 }
@@ -225,8 +225,8 @@ func TestPinnedStoreErrorFailsClosed(t *testing.T) {
 
 	resp, noted := callTool(t, r, "fs__read")
 	wantCode(t, resp, jsonrpc.CodeInternalError)
-	if noted.Decision != note.Denied || noted.Reason != PinCheckFailedReason {
-		t.Errorf("noted %+v, want denied with %q", noted, PinCheckFailedReason)
+	if noted.Decision != note.Denied || noted.Reason != pinning.CheckFailedReason {
+		t.Errorf("noted %+v, want denied with %q", noted, pinning.CheckFailedReason)
 	}
 	if fs.gotToolsCall() {
 		t.Error("a call went through although its tools could not be checked")

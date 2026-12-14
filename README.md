@@ -40,7 +40,10 @@ flowchart TD
   P --> RL["Rate limit<br/>per agent + tool"]:::check
   RL -.->|over the limit| X3["Rate limited<br/>out of tokens for this tool<br/>-31029, retry after N ms"]:::refusal
   RL --> R["Router<br/>pick upstream by prefix"]:::router
-  R --> B["Circuit breaker<br/>one per upstream<br/>opens after 5 failures in a row"]:::resilience
+  R --> PIN["Tool pinning<br/>tool must match its approved version"]:::check
+  PIN -.->|changed or new| X6["Tool quarantined<br/>hidden from tools/list<br/>#quot;waiting for review#quot;"]:::refusal
+  PIN -.->|hashes| PINS[("Pins<br/>approved + pending versions")]:::storage
+  PIN --> B["Circuit breaker<br/>one per upstream<br/>opens after 5 failures in a row"]:::resilience
   B -.->|open| X4["Refused at once<br/>#quot;upstream unavailable#quot;<br/>tools leave tools/list"]:::refusal
   B --> TO["Per-upstream timeout<br/>from the config, never retried"]:::resilience
   TO -.->|too slow| X5["Error reply<br/>#quot;upstream timed out#quot;<br/>counts for the breaker"]:::refusal

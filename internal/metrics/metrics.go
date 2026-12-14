@@ -16,6 +16,7 @@ import (
 
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/audit"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/breaker"
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/pinning"
 )
 
 const namespace = "mcpgw"
@@ -56,6 +57,7 @@ type Metrics struct {
 
 	breakerOpened  *prometheus.CounterVec
 	breakerRefused *prometheus.CounterVec
+	quarantined    *prometheus.CounterVec
 }
 
 // New registers the metrics. knownTool says whether a tool name is real
@@ -71,7 +73,7 @@ func New(knownTool, knownAgent func(string) bool) *Metrics {
 		}, []string{"agent", "tool", "decision", "status"}),
 		denials: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Name: "tool_call_denials_total",
-			Help: "Refused tool calls by reason: tool (not allowed or unknown), arguments, or rate_limited.",
+			Help: "Refused tool calls by reason: tool (not allowed or unknown), arguments, rate_limited, or pinning (tool quarantined or not checkable).",
 		}, []string{"agent", "tool", "reason"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace, Name: "tool_call_duration_seconds",
@@ -95,8 +97,12 @@ func New(knownTool, knownAgent func(string) bool) *Metrics {
 			Namespace: namespace, Name: "upstream_breaker_refused_total",
 			Help: "Calls an upstream's circuit breaker refused without contacting the upstream.",
 		}, []string{"upstream"}),
+		quarantined: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "tool_quarantined_total",
+			Help: "Tool versions quarantined, by upstream and reason (changed since approval, or new and not approved yet). Any increase needs a review.",
+		}, []string{"upstream", "reason"}),
 	}
-	m.reg.MustRegister(m.calls, m.denials, m.duration, m.upstream, m.refused, m.breakerOpened, m.breakerRefused,
+	m.reg.MustRegister(m.calls, m.denials, m.duration, m.upstream, m.refused, m.breakerOpened, m.breakerRefused, m.quarantined,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
@@ -142,6 +148,22 @@ func (m *Metrics) BreakerOpened(upstream string) {
 // BreakerRefused counts one call an upstream's breaker refused.
 func (m *Metrics) BreakerRefused(upstream string) {
 	m.breakerRefused.WithLabelValues(upstream).Inc()
+}
+
+// WatchPinning starts the quarantine counter at 0 for every upstream and
+// reason, so alerts can rely on the series existing. Upstream names come
+// from the config, so the labels stay bounded.
+func (m *Metrics) WatchPinning(upstreams []string) {
+	for _, name := range upstreams {
+		for _, reason := range []pinning.Reason{pinning.ReasonChanged, pinning.ReasonNew} {
+			m.quarantined.WithLabelValues(name, string(reason))
+		}
+	}
+}
+
+// ToolQuarantined counts one newly quarantined tool version.
+func (m *Metrics) ToolQuarantined(upstream string, reason pinning.Reason) {
+	m.quarantined.WithLabelValues(upstream, string(reason)).Inc()
 }
 
 // breakerCollector reads every breaker's state when Prometheus scrapes, so
@@ -216,6 +238,8 @@ func denialReason(e audit.Entry) string {
 		return "rate_limited"
 	case e.Decision != audit.Denied:
 		return ""
+	case e.Reason == pinning.QuarantinedReason, e.Reason == pinning.CheckFailedReason:
+		return "pinning"
 	case e.Status == audit.StatusToolError:
 		return "arguments"
 	default:

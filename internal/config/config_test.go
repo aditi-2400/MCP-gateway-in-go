@@ -65,6 +65,14 @@ upstreams:
 			},
 		},
 		{
+			name: "pinning",
+			yaml: "upstreams:\n  - name: gh\n    command: x\n    pinning: {trust_on_first_use: true}\n  - name: fs\n    command: y\n    pinning: {}\n",
+			want: []Upstream{
+				{Name: "gh", Command: "x", Pinning: &Pinning{TrustOnFirstUse: true}},
+				{Name: "fs", Command: "y", Pinning: &Pinning{}},
+			},
+		},
+		{
 			name: "longest allowed name",
 			yaml: "upstreams:\n  - name: " + strings.Repeat("a", maxNameLength) + "\n    command: x\n",
 			want: []Upstream{{Name: strings.Repeat("a", maxNameLength), Command: "x"}},
@@ -120,6 +128,8 @@ func TestParseInvalid(t *testing.T) {
 		{name: "breaker open_for zero", yaml: "upstreams:\n  - name: fs\n    command: x\n    breaker: {open_for: 0s}\n", wantErr: []string{"upstreams[0]", "breaker open_for must be positive"}},
 		{name: "breaker open_for negative", yaml: "upstreams:\n  - name: fs\n    command: x\n    breaker: {open_for: -1s}\n", wantErr: []string{"breaker open_for must be positive"}},
 		{name: "breaker unknown field", yaml: "upstreams:\n  - name: fs\n    command: x\n    breaker: {threshold: 3}\n", wantErr: []string{"parse", "threshold"}},
+		{name: "pinning unknown field", yaml: "upstreams:\n  - name: fs\n    command: x\n    pinning: {trust: true}\n", wantErr: []string{"parse", "trust"}},
+		{name: "pinning not a bool", yaml: "upstreams:\n  - name: fs\n    command: x\n    pinning: {trust_on_first_use: maybe}\n", wantErr: []string{"parse"}},
 		{name: "timeout not a duration", yaml: "upstreams:\n  - name: fs\n    command: x\n    timeout: soon\n", wantErr: []string{"parse"}},
 		{
 			name:    "duplicate name",
@@ -234,5 +244,22 @@ func TestRawKeyInConfigIsRejectedWithoutEchoingIt(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), rawKey) {
 		t.Fatalf("error %q echoes the key", err)
+	}
+}
+
+// Review first is the default: only an explicit true skips it.
+func TestTrustOnFirstUse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		u    Upstream
+		want bool
+	}{
+		{"no pinning block", Upstream{}, false},
+		{"empty pinning block", Upstream{Pinning: &Pinning{}}, false},
+		{"set", Upstream{Pinning: &Pinning{TrustOnFirstUse: true}}, true},
+	} {
+		if got := tc.u.TrustOnFirstUse(); got != tc.want {
+			t.Errorf("%s: TrustOnFirstUse() = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

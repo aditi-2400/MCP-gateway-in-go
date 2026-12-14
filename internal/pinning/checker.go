@@ -11,6 +11,12 @@ import (
 	"time"
 )
 
+// Reasons the audit log gives for a call refused by pinning.
+const (
+	QuarantinedReason = "tool quarantined: waiting for review"
+	CheckFailedReason = "tool could not be checked against its approved version"
+)
+
 // Reason says why a tool was quarantined.
 type Reason string
 

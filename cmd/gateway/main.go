@@ -46,6 +46,7 @@ import (
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/config"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/jsonrpc"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/metrics"
+	"github.com/aditi-2400/MCP-gateway-in-go/internal/pinning"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/policy"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/progress"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/proxy"
@@ -249,10 +250,15 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		ReserveWait: f.auditWait,
 		Logger:      logger.With("component", "audit"),
 	})
+	// Tool pins live in the same file, in their own tables.
+	pinStore, err := pinning.OpenSQLite(ctx, f.auditDB)
+	if err != nil {
+		return errors.Join(err, recorder.Close(ctx), store.Close())
+	}
 	closeAudit := func() error {
 		flushCtx, cancel := context.WithTimeout(context.Background(), auditFlushTimeout)
 		defer cancel()
-		return errors.Join(recorder.Close(flushCtx), store.Close())
+		return errors.Join(recorder.Close(flushCtx), store.Close(), pinStore.Close())
 	}
 
 	tracer, stopTracing, err := startTracing(f.trace, logger.With("component", "tracing"))
@@ -293,6 +299,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		if u.Timeout != nil {
 			attrs = append(attrs, "timeout", *u.Timeout)
 		}
+		if u.TrustOnFirstUse() {
+			attrs = append(attrs, "trust_on_first_use", true)
+		}
 		logger.Info("upstream started", attrs...)
 	}
 
@@ -309,9 +318,13 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if metricsLn != nil {
 		m = metrics.New(knownTool, knownAgents(cfg))
 	}
-	named, err := routes(group, cfg, tracer, knownTool, logger, m)
+	pins, err := newPins(pinStore, cfg, logger, m)
+	var named []router.Named
 	if err == nil {
-		rt, err = router.New(named, router.Options{Logger: logger.With("component", "router")})
+		named, err = routes(group, cfg, tracer, knownTool, logger, m)
+	}
+	if err == nil {
+		rt, err = router.New(named, router.Options{Logger: logger.With("component", "router"), Pins: pins})
 	}
 	if err != nil {
 		stopTracing()
@@ -464,6 +477,27 @@ func breakerOptions(upstream string, s breaker.Settings, logger *slog.Logger, m 
 }
 
 // breakersOf maps each upstream name to its breaker, for the metrics.
+// newPins builds the tool pinning checker. Upstreams set to
+// trust_on_first_use skip review the first time they are seen; every other
+// upstream's tools wait for `gateway pins approve`. With metrics, each newly
+// quarantined tool is counted.
+func newPins(store pinning.Store, cfg *config.Config, logger *slog.Logger, m *metrics.Metrics) (*pinning.Checker, error) {
+	tofu := make(map[string]bool)
+	names := make([]string, len(cfg.Upstreams))
+	for i, u := range cfg.Upstreams {
+		names[i] = u.Name
+		if u.TrustOnFirstUse() {
+			tofu[u.Name] = true
+		}
+	}
+	opts := pinning.CheckerOptions{TrustOnFirstUse: tofu, Logger: logger.With("component", "pinning")}
+	if m != nil {
+		m.WatchPinning(names)
+		opts.OnQuarantine = func(upstream, _ string, reason pinning.Reason) { m.ToolQuarantined(upstream, reason) }
+	}
+	return pinning.NewChecker(store, opts)
+}
+
 func breakersOf(named []router.Named) map[string]*breaker.Breaker {
 	out := make(map[string]*breaker.Breaker, len(named))
 	for _, n := range named {

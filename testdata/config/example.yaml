@@ -13,6 +13,11 @@ upstreams:
     # Optional: when to stop calling an upstream that keeps timing out or
     # dropping the connection. These are the defaults.
     breaker: {failures: 5, open_for: 30s}
+    # Optional: tool pinning. By default every tool of a new upstream waits
+    # for review (`gateway pins approve`) before agents can see or call it,
+    # and any tool that changes later waits again. trust_on_first_use skips
+    # the first review; only use it for servers you control, like this fake.
+    pinning: {trust_on_first_use: true}
 
 # Agents are the callers allowed in. Only the SHA-256 of each API key is
 # stored here. This hash belongs to a key nobody has; make your own with

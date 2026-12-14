@@ -190,7 +190,7 @@ func TestBinaryKeygenThenConnect(t *testing.T) {
 	}
 	key := strings.TrimSpace(keyOut.String())
 
-	cfgText := "upstreams:\n  - name: fake\n    command: " + fakeUpstreamBin + "\nagents:\n" + snippet.String()
+	cfgText := "upstreams:\n  - name: fake\n    command: " + fakeUpstreamBin + "\n    pinning: {trust_on_first_use: true}\nagents:\n" + snippet.String()
 	path := filepath.Join(t.TempDir(), "gateway.yaml")
 	if err := os.WriteFile(path, []byte(cfgText), 0o600); err != nil {
 		t.Fatal(err)

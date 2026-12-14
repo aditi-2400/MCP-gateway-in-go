@@ -23,12 +23,6 @@ import (
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/upstream"
 )
 
-// Reasons noted for the audit log when pinning refuses a call.
-const (
-	QuarantinedReason    = "tool quarantined: waiting for review"
-	PinCheckFailedReason = "tool could not be checked against its approved version"
-)
-
 // errPinCheck marks a failed pinning check, as opposed to a failed upstream.
 var errPinCheck = errors.New("pinning check failed")
 
@@ -453,7 +447,7 @@ func (r *Router) checkPinned(ctx context.Context, name string, up Upstream, tool
 		return nil, nil
 	case pinning.Quarantined:
 		r.logger.Info("call refused: tool quarantined", "tool", fullName)
-		note.Deny(ctx, QuarantinedReason)
+		note.Deny(ctx, pinning.QuarantinedReason)
 		return errorMessage(&jsonrpc.Error{
 			Code:    jsonrpc.CodeInvalidParams,
 			Message: "Tool unavailable: " + fullName + " is waiting for review",
@@ -468,7 +462,7 @@ func (r *Router) checkPinned(ctx context.Context, name string, up Upstream, tool
 
 func (r *Router) pinCheckFailed(ctx context.Context, tool string, err error) *jsonrpc.Message {
 	r.logger.Warn("call refused: tool could not be checked", "tool", tool, "error", err)
-	note.Deny(ctx, PinCheckFailedReason)
+	note.Deny(ctx, pinning.CheckFailedReason)
 	return errorMessage(&jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "Tool unavailable: could not check " + tool})
 }
 

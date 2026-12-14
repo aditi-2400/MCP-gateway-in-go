@@ -209,7 +209,7 @@ DIAGRAMS = {
         ],
     },
     "week5-flow": {
-        "title": "Week 5 (so far): protecting against slow or broken servers",
+        "title": "Week 5 (so far): protecting against slow, broken, or changed servers",
         "rows": [
             CLIENTS, TRANSPORT_AUTH,
             R(N("check", "Audit", "reserve slot, record outcome"),
@@ -219,6 +219,9 @@ DIAGRAMS = {
             R(N("check", "Rate limit", "per agent + tool"),
               left=[N("refusal", "Rate limited", "out of tokens for this tool", "-31029, retry after N ms", edge="over the limit")]),
             ROUTER,
+            R(N("check", "Tool pinning", "tool must match its approved version", "checked on every tools/list"),
+              left=[N("refusal", "Tool quarantined", "hidden from tools/list", "\"waiting for review\"", edge="changed or new")],
+              right=[N("storage", "Pins", "approved + pending versions", "same SQLite file", edge="hashes")]),
             R(N("resilience", "Circuit breaker", "one per upstream", "opens after 5 failures in a row"),
               left=[N("refusal", "Refused at once", "\"upstream unavailable\"", "tools leave tools/list", edge="open")]),
             R(N("resilience", "Per-upstream timeout", "from the config, never retried"),
