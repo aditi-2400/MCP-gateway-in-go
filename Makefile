@@ -1,4 +1,4 @@
-.PHONY: all build test vet fmt fmt-check check run bench clean
+.PHONY: all build test vet fmt fmt-check check fuzz run bench clean
 
 BIN_DIR := bin
 GATEWAY := $(BIN_DIR)/gateway
@@ -28,6 +28,16 @@ fmt-check:
 
 # Everything that must pass before a change is done.
 check: fmt-check vet test
+
+# Fuzzes the parsers that read untrusted input, FUZZTIME each (default 30s;
+# try FUZZTIME=5m). Go fuzzes one target per run. A failing input is saved
+# under the package's testdata/fuzz and runs with every go test after that.
+FUZZTIME ?= 30s
+fuzz:
+	go test ./internal/jsonrpc -run '^$$' -fuzz '^FuzzParse$$' -fuzztime $(FUZZTIME)
+	go test ./internal/jsonrpc -run '^$$' -fuzz '^FuzzReader$$' -fuzztime $(FUZZTIME)
+	go test ./internal/jsonrpc -run '^$$' -fuzz '^FuzzID$$' -fuzztime $(FUZZTIME)
+	go test ./internal/pinning -run '^$$' -fuzz '^FuzzFingerprint$$' -fuzztime $(FUZZTIME)
 
 # Runs the gateway over stdio in front of the fake upstream, with a fresh key
 # for a "dev" agent that may call every fake tool. Type JSON-RPC lines into

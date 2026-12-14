@@ -147,7 +147,10 @@ make check    # gofmt check, go vet, and go test ./... -race
 make test     # tests only
 make fmt      # format all files
 make build    # builds bin/gateway
+make fuzz     # fuzzes the parsers for untrusted input, 30s each (FUZZTIME=5m for longer)
 ```
+
+The fuzz tests check properties that must hold for any input: the JSON-RPC parser never panics, only gives parse or invalid-request errors, accepts only messages that follow JSON-RPC's rules, and a parsed message encodes and parses back to the same message; the stdio line reader matches a simple reference; and a tool fingerprint stays the same when its own stored definition is fingerprinted again. Their seed inputs also run as normal tests in `make check`. One thing fuzzing showed: when the gateway forwards a message it re-encodes it, so `<`, `>`, `&`, U+2028, and U+2029 inside strings come out escaped (`\u003c` and so on). The JSON means the same, but it isn't byte for byte what the client sent.
 
 ## Run
 
