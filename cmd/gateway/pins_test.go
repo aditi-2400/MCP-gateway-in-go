@@ -129,3 +129,31 @@ func TestPinningCatchesAChangedTool(t *testing.T) {
 		t.Error("the poisoned description was logged; logs should carry hashes only")
 	}
 }
+
+// The whole review loop on a live gateway: nothing listed, a person approves
+// with `gateway pins approve` next to it, and the next tools/list has the
+// tools, with no restart.
+func TestPinningApproveWhileRunning(t *testing.T) {
+	cfg := writeConfig(t, upstreamEntry{name: "fake", command: fakeUpstreamBin, reviewFirst: true})
+	g := startGateway(t, context.Background(), "-config", cfg)
+	if list := listTools(g); strings.Contains(list, `"fake__`) {
+		t.Fatalf("tools/list = %s, want nothing before review", list)
+	}
+
+	out, _, err := runPinsCmd(t, strings.NewReader("y\n"), "approve", "-db", auditDBFor(cfg), "-upstream", "fake", "-all")
+	if err != nil {
+		t.Fatalf("pins approve: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "Approve these 7 tools? [y/N]") {
+		t.Errorf("approve output:\n%s", out)
+	}
+
+	if list := listTools(g); !strings.Contains(list, `"fake__echo"`) {
+		t.Errorf("after approval, tools/list = %s, want fake__echo", list)
+	}
+	g.send(echoCall)
+	if resp := g.next(); resp.Error != nil {
+		t.Errorf("approved tool refused: %v", resp.Error)
+	}
+	stopGateway(t, g)
+}

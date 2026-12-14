@@ -10,6 +10,9 @@
 //	gateway ... -trace     (collector from OTEL_EXPORTER_OTLP_ENDPOINT)
 //	gateway keygen -agent NAME
 //	gateway audit -db audit.db [-agent NAME] [-tool NAME] [-decision D] [-since 1h] [-json]
+//	gateway pins list -db audit.db
+//	gateway pins approve -db audit.db -tool UPSTREAM__TOOL [-hash sha256:...]
+//	gateway pins approve -db audit.db -upstream UPSTREAM -all
 //
 // Every caller needs an API key from keygen. Over stdio it goes in the
 // MCP_GATEWAY_API_KEY environment variable; over HTTP, in an
@@ -192,6 +195,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	if len(args) > 0 && args[0] == "audit" {
 		return runAudit(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "pins" {
+		return runPins(ctx, args[1:], stdin, stdout, stderr)
 	}
 	f, err := parseFlags(args, stderr)
 	if err != nil {
