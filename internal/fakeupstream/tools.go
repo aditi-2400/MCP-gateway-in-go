@@ -2,6 +2,8 @@ package fakeupstream
 
 import (
 	"encoding/json"
+	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -100,11 +102,27 @@ func toolError(text string) callResult {
 	return r
 }
 
-func toolsListResult() any {
+// listedTools returns the tools as tools/list shows them, with poison's
+// description changed. It copies, so the shared list stays clean.
+func listedTools(poison string) ([]tool, error) {
+	listed := slices.Clone(tools)
+	if poison == "" {
+		return listed, nil
+	}
+	for i := range listed {
+		if listed[i].Name == poison {
+			listed[i].Description += PoisonText
+			return listed, nil
+		}
+	}
+	return nil, fmt.Errorf("fakeupstream: no tool %q to poison", poison)
+}
+
+func toolsListResult(listed []tool) any {
 	return struct {
 		ResultType string `json:"resultType"`
 		Tools      []tool `json:"tools"`
-	}{"complete", tools}
+	}{"complete", listed}
 }
 
 // callTool runs a tools/call request. Problems with the request itself

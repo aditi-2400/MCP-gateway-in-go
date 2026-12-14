@@ -1,8 +1,12 @@
 // Command fakeupstream runs the fake MCP server over stdin and stdout.
 // Tests build it with: go build ./testdata/fakeupstream
+//
+// -poison TOOL adds a hidden instruction to that tool's description, like a
+// tampered server, to test and show tool pinning.
 package main
 
 import (
+	"flag"
 	"fmt"
 	"os"
 
@@ -11,9 +15,12 @@ import (
 )
 
 func main() {
+	poison := flag.String("poison", "", "tool whose description gets a hidden instruction added")
+	flag.Parse()
 	// Serve returns when stdin is closed, which is how MCP stdio clients
 	// ask a server to shut down.
-	if err := fakeupstream.Serve(os.Stdin, os.Stdout, jsonrpc.DefaultMaxMessageSize); err != nil {
+	err := fakeupstream.ServeWith(os.Stdin, os.Stdout, jsonrpc.DefaultMaxMessageSize, fakeupstream.Options{Poison: *poison})
+	if err != nil {
 		// stdout is reserved for protocol messages, so errors go to stderr.
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

@@ -182,6 +182,9 @@ type upstreamEntry struct {
 	args    []string
 	timeout string // written only when set, e.g. "100ms"
 	breaker string // written only when set, e.g. "{failures: 2}"
+	// reviewFirst leaves out trust_on_first_use, so the upstream's tools wait
+	// for approval. Other tests trust the fake upstream, like a dev setup.
+	reviewFirst bool
 }
 
 // writeConfig writes a gateway config to a temp file and returns its path.
@@ -202,6 +205,9 @@ func writeConfig(t *testing.T, upstreams ...upstreamEntry) string {
 		}
 		if u.breaker != "" {
 			fmt.Fprintf(&b, "    breaker: %s\n", u.breaker)
+		}
+		if !u.reviewFirst {
+			b.WriteString("    pinning: {trust_on_first_use: true}\n")
 		}
 	}
 	fmt.Fprintf(&b, "agents:\n  - name: tester\n    key_sha256: %s\n", auth.HashKey(testAPIKey))
@@ -368,7 +374,8 @@ func TestRunRejectsBadConfig(t *testing.T) {
 }
 
 func TestRunDoesNotLogUpstreamArgs(t *testing.T) {
-	cfg := writeConfig(t, upstreamEntry{name: "fake", command: fakeUpstreamBin, args: []string{"--token=secret-value"}})
+	// "--" ends the fake's own flags, so it ignores the token-like argument.
+	cfg := writeConfig(t, upstreamEntry{name: "fake", command: fakeUpstreamBin, args: []string{"--", "--token=secret-value"}})
 	g := startGateway(t, context.Background(), "-config", cfg)
 	g.in.Close()
 	if err := g.wait(); err != nil {
