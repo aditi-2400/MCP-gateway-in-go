@@ -94,7 +94,7 @@ When an upstream doesn't reply, the client gets a JSON-RPC error (`-32603`) sayi
 | Policy engine | YAML rules, default deny, argument checks like path prefixes and blocked SQL | Built |
 | Rate limiting | Token bucket per agent and per tool | Built |
 | Audit log | Append-only SQLite log of every tool call, with redacted arguments | Built |
-| Observability | Prometheus metrics and OpenTelemetry traces | Built |
+| Observability | Prometheus metrics, OpenTelemetry traces, and a Grafana dashboard | Built |
 | Resilience | Timeouts, circuit breakers, restarting crashed servers, no automatic retries on tools with side effects | Built, with logs and metrics |
 | Description pinning | Hashes each tool's description and schema, and quarantines a new or changed tool until a person approves it | Built |
 
@@ -152,6 +152,7 @@ make build    # builds bin/gateway
 make fuzz     # fuzzes the parsers for untrusted input, 30s each (FUZZTIME=5m for longer)
 make demo     # runs the demo below
 make bench    # reruns the benchmarks (several minutes)
+make observe  # starts Jaeger, Prometheus, and Grafana in Docker (see Dashboard)
 ```
 
 The fuzz tests check properties that must hold for any input: the JSON-RPC parser never panics, only gives parse or invalid-request errors, accepts only messages that follow JSON-RPC's rules, and a parsed message encodes and parses back to the same message; the stdio line reader matches a simple reference; and a tool fingerprint stays the same when its own stored definition is fingerprinted again. Their seed inputs also run as normal tests in `make check`. One thing fuzzing showed: when the gateway forwards a message it re-encodes it, so `<`, `>`, `&`, U+2028, and U+2029 inside strings come out escaped (`\u003c` and so on). The JSON means the same, but it isn't byte for byte what the client sent.
@@ -398,10 +399,10 @@ A client can send its own trace context in `_meta`, but that is untrusted input:
 
 If the collector is down, tool calls work as usual. Failed sends are logged as warnings, and shutdown waits at most 5 seconds to send the last spans.
 
-To look at traces locally, run [Jaeger](https://www.jaegertracing.io/) in Docker. It takes OTLP on port 4318 and shows traces at http://localhost:16686:
+To look at traces locally, `make observe` (see [Dashboard](#dashboard)) starts [Jaeger](https://www.jaegertracing.io/) along with Prometheus and Grafana. To run Jaeger on its own, start it in Docker. It takes OTLP on port 4318 and shows traces at http://localhost:16686:
 
 ```sh
-docker run --rm -d --name jaeger -p 16686:16686 -p 4318:4318 jaegertracing/jaeger:latest
+docker run --rm -d --name jaeger -p 127.0.0.1:16686:16686 -p 127.0.0.1:4318:4318 jaegertracing/jaeger:2.23.0
 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 bin/gateway -config gateway.yaml -policy policy.yaml -audit-db audit.db -trace
 ```
 
@@ -409,6 +410,28 @@ Pick `mcp-gateway` under Service and click Find Traces. Jaeger keeps traces in m
 
 - The search only covers the Lookback window, "Last 1 hour" by default. Older traces are still there; make the window bigger to see them.
 - A span is named after its tool only once the gateway has fetched that upstream's tool list. Calls sent before that are named plain `tools/call`. The tool name is still in the `gen_ai.tool.name` attribute.
+
+### Dashboard
+
+[deploy/observability](deploy/observability) runs Jaeger, Prometheus, and Grafana in Docker, with a Grafana dashboard for the gateway already set up. Every port listens on 127.0.0.1 only. The containers keep no volumes, so `make observe-down` throws all the data away.
+
+```sh
+make observe        # starts the three containers
+make observe-run    # runs a gateway with -metrics and -trace and sends it traffic for 5 minutes
+make observe-down   # stops the containers
+```
+
+Then open:
+
+- Grafana at http://localhost:3000. The "MCP Gateway" dashboard is the home page, and you can view it without logging in.
+- Jaeger at http://localhost:16686. Pick `mcp-gateway` under Service.
+- Prometheus at http://localhost:9091 (9090 is the gateway's metrics port).
+
+The dashboard shows calls per second by decision, denials by reason, time in the gateway and upstream latency at p50 and p99, whether each upstream is up, restarts, circuit breaker state, quarantined tools, and how full the audit queue is.
+
+`make observe-run` ([scripts/observe.sh](scripts/observe.sh)) gives every panel something to show. It runs the gateway over HTTP on 127.0.0.1:8080 with two copies of the fake upstream. `fake` gets allowed calls, a denied argument, a tool no rule allows, an unknown tool, and more `count` calls than its rate limit allows. `crashy` is made to exit every 30 seconds and gets restarted. After the first minute it comes back with a poisoned `echo`, which pinning quarantines. `OBSERVE_SECONDS` changes how long it runs.
+
+To use the dashboard with your own gateway, run it with `-metrics 127.0.0.1:9090`, plus `-trace` with `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318` for traces. Prometheus reaches it through Docker's `host.docker.internal`.
 
 ## Demo
 

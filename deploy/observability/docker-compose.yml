@@ -1,0 +1,39 @@
+# Local observability for the gateway: Jaeger shows traces, Prometheus
+# scrapes /metrics, and Grafana shows the dashboard. Start it with
+# `make observe`, then run a gateway with traffic with `make observe-run`.
+# Every port listens on 127.0.0.1 only. There are no volumes, so
+# `make observe-down` throws all the data away.
+name: mcp-gateway-observability
+
+services:
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports:
+      - "127.0.0.1:16686:16686" # UI
+      - "127.0.0.1:4318:4318"   # OTLP over HTTP; the gateway sends traces here
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9091:9090" # 9090 on the host is the gateway's -metrics
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    environment:
+      # Anyone who can reach 127.0.0.1:3000 may view, not edit. The admin
+      # login stays Grafana's default, which it asks you to change.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/mcp-gateway.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+      - jaeger

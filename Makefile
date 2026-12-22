@@ -1,4 +1,4 @@
-.PHONY: all build test vet fmt fmt-check check fuzz run bench demo clean
+.PHONY: all build test vet fmt fmt-check check fuzz run bench demo observe observe-run observe-down clean
 
 BIN_DIR := bin
 GATEWAY := $(BIN_DIR)/gateway
@@ -69,6 +69,21 @@ bench: build
 # a rate-limited burst, the audit log, and a pinning alert. See scripts/demo.sh.
 demo:
 	@bash scripts/demo.sh
+
+# Local Jaeger, Prometheus, and Grafana (see deploy/observability). observe
+# starts them in Docker; observe-run starts a gateway with metrics and traces
+# on and sends it traffic (OBSERVE_SECONDS, default 300); observe-down stops
+# the containers.
+OBSERVE_COMPOSE := docker compose -f deploy/observability/docker-compose.yml
+observe:
+	$(OBSERVE_COMPOSE) up -d
+	@echo "Grafana: http://localhost:3000  Jaeger: http://localhost:16686  Prometheus: http://localhost:9091"
+
+observe-run:
+	@bash scripts/observe.sh
+
+observe-down:
+	$(OBSERVE_COMPOSE) down
 
 clean:
 	rm -rf $(BIN_DIR)
