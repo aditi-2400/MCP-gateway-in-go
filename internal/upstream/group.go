@@ -23,21 +23,19 @@ type Spec struct {
 	Command Command
 }
 
-// Member is one running upstream in a Group.
+// Member is one upstream in a Group.
 type Member struct {
-	Name    string
-	Process *Process
+	Name string
+	// Upstream sends calls to the member's current process, and restarts
+	// the process if it exits.
+	Upstream *Supervisor
 }
 
-// Group is a set of upstream processes started together and stopped
-// together.
+// Group is a set of upstreams started together and stopped together. While
+// it runs, each member that exits is restarted on its own, so one crashed
+// server doesn't stop the others.
 type Group struct {
 	members []Member
-
-	done     chan struct{} // closed when the first member exits
-	doneOnce sync.Once
-	mu       sync.Mutex
-	err      error // why the first member exited
 
 	closeOnce sync.Once
 	closeErr  error
@@ -46,35 +44,58 @@ type Group struct {
 // StartGroup starts every upstream in order and checks each one with a
 // server/discover request. If any upstream fails to start or fails the check,
 // the ones already started are stopped and an error naming the failed
-// upstream is returned, so the gateway never runs with part of its config.
+// upstream is returned, so the gateway never starts with part of its config.
+// Restarts only cover members that were running and then exited.
 func StartGroup(ctx context.Context, specs []Spec, opts Options) (*Group, error) {
 	if len(specs) == 0 {
 		return nil, errors.New("upstream: no upstreams to start")
 	}
 	opts = opts.withDefaults()
-	g := &Group{done: make(chan struct{})}
 
-	for _, spec := range specs {
+	starters := make([]startFunc, len(specs))
+	firsts := make([]instance, 0, len(specs))
+	for i, spec := range specs {
 		memberOpts := opts
 		memberOpts.Logger = opts.Logger.With("upstream", spec.Name)
+		starters[i] = processStarter(spec.Command, memberOpts)
 
-		proc, err := Start(spec.Command, memberOpts)
-		if err == nil {
-			g.members = append(g.members, Member{Name: spec.Name, Process: proc})
-			err = checkServer(ctx, proc, opts)
-		}
+		first, err := starters[i](ctx)
 		if err != nil {
-			if closeErr := g.Close(); closeErr != nil {
+			if closeErr := closeAll(firsts); closeErr != nil {
 				opts.Logger.Warn("stop upstreams after failed start", "error", closeErr)
 			}
 			return nil, fmt.Errorf("upstream %q: %w", spec.Name, err)
 		}
+		firsts = append(firsts, first)
 	}
 
-	for _, m := range g.members {
-		go g.watch(m)
+	g := &Group{members: make([]Member, len(specs))}
+	for i, spec := range specs {
+		g.members[i] = Member{Name: spec.Name, Upstream: newSupervisor(firsts[i], starters[i], supervisorOptions{
+			logger:       opts.Logger.With("upstream", spec.Name),
+			onRestart:    onRestartFor(spec.Name, opts.OnRestart),
+			initialDelay: opts.restartDelay,
+		})}
 	}
 	return g, nil
+}
+
+func onRestartFor(name string, hook func(string)) func() {
+	if hook == nil {
+		return nil
+	}
+	return func() { hook(name) }
+}
+
+// closeAll stops instances at the same time and joins their errors.
+func closeAll(insts []instance) error {
+	errs := make([]error, len(insts))
+	var wg sync.WaitGroup
+	for i, inst := range insts {
+		wg.Go(func() { errs[i] = inst.Close() })
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 // checkServer makes sure a new upstream is alive and speaks our protocol
@@ -103,29 +124,9 @@ func checkServer(ctx context.Context, p *Process, opts Options) error {
 	return nil
 }
 
-func (g *Group) watch(m Member) {
-	<-m.Process.Done()
-	g.doneOnce.Do(func() {
-		g.mu.Lock()
-		g.err = fmt.Errorf("upstream %q: %w", m.Name, m.Process.Err())
-		g.mu.Unlock()
-		close(g.done)
-	})
-}
-
-// Members returns the running upstreams in config order.
+// Members returns the upstreams in config order.
 func (g *Group) Members() []Member {
 	return slices.Clone(g.members)
-}
-
-// Done is closed when any member exits, including during Close.
-func (g *Group) Done() <-chan struct{} { return g.done }
-
-// Err says which member exited first and why, or nil while all are running.
-func (g *Group) Err() error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.err
 }
 
 // Close stops every member at the same time, so one slow upstream does not
@@ -136,7 +137,7 @@ func (g *Group) Close() error {
 		var wg sync.WaitGroup
 		for i, m := range g.members {
 			wg.Go(func() {
-				if err := m.Process.Close(); err != nil {
+				if err := m.Upstream.Close(); err != nil {
 					errs[i] = fmt.Errorf("upstream %q: %w", m.Name, err)
 				}
 			})

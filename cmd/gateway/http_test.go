@@ -9,7 +9,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
-	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -108,14 +107,22 @@ func TestRunServesHTTP(t *testing.T) {
 	}
 }
 
-func TestRunHTTPFailsWhenAnUpstreamExits(t *testing.T) {
+func TestRunHTTPKeepsGoingWhenAnUpstreamExits(t *testing.T) {
 	skipWithoutShell(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	cfg := writeConfig(t, upstreamEntry{name: "steady", command: fakeUpstreamBin}, discoverThenExit)
-	g := startGateway(t, context.Background(), "-config", cfg, "-http", "127.0.0.1:0")
+	g := startGateway(t, ctx, "-config", cfg, "-http", "127.0.0.1:0")
+	url := waitForHTTP(t, g.stderr)
 
-	err := g.wait()
-	if !errors.Is(err, errUpstreamExited) || !strings.Contains(err.Error(), `"flaky"`) {
-		t.Fatalf("run() error = %v, want errUpstreamExited naming \"flaky\"", err)
+	waitForLog(t, g.stderr, "upstream exited, restarting")
+	status, resp := postMCP(t, url, "tools/list", "", `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{`+validMeta+`}}`)
+	if status != http.StatusOK || resp.Error != nil || !strings.Contains(string(resp.Result), `"name":"steady__echo"`) {
+		t.Fatalf("tools/list after flaky exited: status %d, result %s, error %v; want steady's tools", status, resp.Result, resp.Error)
+	}
+	cancel()
+	if err := g.wait(); err != nil {
+		t.Fatalf("run() error = %v, want nil on signal", err)
 	}
 }
 

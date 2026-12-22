@@ -39,6 +39,7 @@ config.local.yaml
 # Personal notes and AI assistant instructions (kept local)
 /CLAUDE.md
 /PROGRESS.md
+/PLAN.md
 
 # Logs
 *.log

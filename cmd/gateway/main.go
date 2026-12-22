@@ -63,10 +63,6 @@ import (
 // have already been printed.
 var errUsage = errors.New("usage error")
 
-// errUpstreamExited means an upstream server stopped while the client was
-// still connected.
-var errUpstreamExited = errors.New("upstream server exited")
-
 // auditFlushTimeout bounds how long shutdown waits for audit entries to be
 // written.
 const auditFlushTimeout = 10 * time.Second
@@ -184,8 +180,8 @@ func usageFailure(fs *flag.FlagSet, msg string) error {
 
 // run is the whole program, minus process exit codes, so tests can drive it.
 // It returns nil when the client closes stdin or ctx is cancelled (Ctrl+C or
-// SIGTERM), and an error if the config is bad, an upstream fails to start, or
-// an upstream exits while the client is connected.
+// SIGTERM), and an error if the config is bad or an upstream fails to start.
+// An upstream that exits later is restarted and doesn't end run.
 //
 // getenv reads environment variables (os.Getenv in production), so tests can
 // supply a key without changing the real environment.
@@ -367,9 +363,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 
 	var serveErr error
 	if f.httpAddr != "" {
-		serveErr = serveHTTP(ctx, handler, guard, authn, tracker, group, f, tlsConfig, logger)
+		serveErr = serveHTTP(ctx, handler, guard, authn, tracker, f, tlsConfig, logger)
 	} else {
-		serveErr = serve(ctx, p, group, stdin, stdout)
+		serveErr = p.Serve(ctx, stdin, stdout)
 	}
 	if ctx.Err() != nil {
 		// Ctrl+C or SIGTERM is a normal way to stop.
@@ -459,7 +455,7 @@ func routes(g *upstream.Group, cfg *config.Config, tracer trace.Tracer, knownToo
 		if u.Timeout != nil {
 			timeout = *u.Timeout
 		}
-		named[i] = router.Named{Name: member.Name, Upstream: tracing.WrapUpstream(member.Name, member.Process, tracer, knownTool), Timeout: timeout, Breaker: b}
+		named[i] = router.Named{Name: member.Name, Upstream: tracing.WrapUpstream(member.Name, member.Upstream, tracer, knownTool), Timeout: timeout, Breaker: b}
 	}
 	return named, nil
 }
@@ -544,18 +540,4 @@ func breakerSettings(u config.Upstream) breaker.Settings {
 		s.OpenFor = *u.Breaker.OpenFor
 	}
 	return s
-}
-
-// serve runs the proxy until the client is done, ctx is cancelled, or an
-// upstream exits. Without the upstream watch, a dead upstream would leave the
-// client connected to a gateway that can no longer reach some of its tools.
-// When an upstream exits, requests already in flight still get their replies
-// (a call to the dead upstream gets "upstream unavailable"), the way the HTTP
-// server finishes its requests before shutting down.
-func serve(ctx context.Context, p *proxy.Proxy, group *upstream.Group, stdin io.Reader, stdout io.Writer) error {
-	err := p.ServeUntil(ctx, stdin, stdout, group.Done())
-	if errors.Is(err, proxy.ErrStopped) {
-		return fmt.Errorf("%w: %w", errUpstreamExited, group.Err())
-	}
-	return err
 }

@@ -42,6 +42,12 @@ type Options struct {
 	Logger *slog.Logger
 	// Stderr receives the child process's stderr (Process only). Defaults to os.Stderr.
 	Stderr io.Writer
+	// OnRestart runs after a Group member that exited was started again and
+	// passed its check (Group only). It gets the member's name.
+	OnRestart func(upstream string)
+
+	// restartDelay overrides RestartInitialDelay, so tests don't wait 1s.
+	restartDelay time.Duration
 }
 
 func (o Options) withDefaults() Options {

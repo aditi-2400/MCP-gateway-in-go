@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -22,7 +23,7 @@ func answerDiscoverThenExit(versions string) Command {
 
 // fastOptions keeps failing startups and shutdowns quick in tests.
 func fastOptions() Options {
-	return Options{Stderr: io.Discard, StartupTimeout: 300 * time.Millisecond, ShutdownTimeout: 300 * time.Millisecond}
+	return Options{Stderr: io.Discard, StartupTimeout: 300 * time.Millisecond, ShutdownTimeout: 300 * time.Millisecond, restartDelay: 10 * time.Millisecond}
 }
 
 func TestStartGroupStartsEveryUpstream(t *testing.T) {
@@ -39,7 +40,7 @@ func TestStartGroupStartsEveryUpstream(t *testing.T) {
 		t.Fatalf("members = %+v, want a then b", members)
 	}
 	for _, m := range members {
-		resp, err := m.Process.Call(testContext(t), "tools/list", []byte(validParams))
+		resp, err := m.Upstream.Call(testContext(t), "tools/list", []byte(validParams))
 		if err != nil || resp.Error != nil {
 			t.Fatalf("%s: tools/list = %v, %v", m.Name, resp, err)
 		}
@@ -49,10 +50,8 @@ func TestStartGroupStartsEveryUpstream(t *testing.T) {
 		t.Fatalf("Close() error = %v", err)
 	}
 	for _, m := range members {
-		select {
-		case <-m.Process.Done():
-		default:
-			t.Errorf("%s still running after Close", m.Name)
+		if _, err := m.Upstream.Call(testContext(t), "tools/list", []byte(validParams)); !errors.Is(err, ErrClosed) {
+			t.Errorf("%s: Call() after Close error = %v, want ErrClosed", m.Name, err)
 		}
 	}
 	if err := g.Close(); err != nil {
@@ -120,24 +119,43 @@ func TestStartGroupFailureStopsUpstreamsAlreadyStarted(t *testing.T) {
 	}
 }
 
-func TestGroupDoneFiresWhenAnyMemberExits(t *testing.T) {
-	skipWithoutShell(t)
+// A member that exits is restarted on its own. The other member keeps
+// answering the whole time, and the group says which member came back.
+func TestGroupRestartsAMemberThatExits(t *testing.T) {
+	opts := fastOptions()
+	restarted := make(chan string, 10)
+	opts.OnRestart = func(name string) { restarted <- name }
 	g, err := StartGroup(testContext(t), []Spec{
 		{Name: "steady", Command: Command{Path: fakeUpstreamBin}},
-		{Name: "flaky", Command: answerDiscoverThenExit(`["2026-07-28"]`)},
-	}, fastOptions())
+		{Name: "crashy", Command: Command{Path: fakeUpstreamBin, Args: []string{"-crash-on", "echo"}}},
+	}, opts)
 	if err != nil {
 		t.Fatalf("StartGroup() error = %v", err)
 	}
 	defer g.Close()
+	steady, crashy := g.Members()[0].Upstream, g.Members()[1].Upstream
+
+	echo := json.RawMessage(`{"name":"echo","arguments":{"text":"hi"},` + validParams[1:])
+	if _, err := crashy.Call(testContext(t), "tools/call", echo); !errors.Is(err, ErrClosed) {
+		t.Fatalf("echo on crashy: error = %v, want ErrClosed from the crash", err)
+	}
+	if resp, err := steady.Call(testContext(t), "tools/list", []byte(validParams)); err != nil || resp.Error != nil {
+		t.Fatalf("steady while crashy is down: %v, %v", resp, err)
+	}
 
 	select {
-	case <-g.Done():
+	case name := <-restarted:
+		if name != "crashy" {
+			t.Fatalf("OnRestart(%q), want crashy", name)
+		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("Done did not fire after a member exited")
+		t.Fatal("crashy was not restarted")
 	}
-	if err := g.Err(); err == nil || !strings.Contains(err.Error(), `"flaky"`) || !errors.Is(err, ErrClosed) {
-		t.Fatalf("Err() = %v, want ErrClosed naming \"flaky\"", err)
+	if resp, err := crashy.Call(testContext(t), "tools/list", []byte(validParams)); err != nil || resp.Error != nil {
+		t.Fatalf("crashy after restart: %v, %v", resp, err)
+	}
+	if err := g.Close(); err != nil {
+		t.Errorf("Close() error = %v", err)
 	}
 }
 

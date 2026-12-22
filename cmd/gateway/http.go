@@ -14,7 +14,6 @@ import (
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/httpfront"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/progress"
 	"github.com/aditi-2400/MCP-gateway-in-go/internal/proxy"
-	"github.com/aditi-2400/MCP-gateway-in-go/internal/upstream"
 )
 
 const (
@@ -93,7 +92,7 @@ func loadTLS(f flags) (*tls.Config, error) {
 }
 
 // serveHTTP serves on f.httpAddr, over TLS if tlsConfig is set.
-func serveHTTP(ctx context.Context, handler proxy.Handler, schemas httpfront.SchemaSource, authn *auth.Authenticator, tracker *progress.Tracker, group *upstream.Group, f flags, tlsConfig *tls.Config, logger *slog.Logger) error {
+func serveHTTP(ctx context.Context, handler proxy.Handler, schemas httpfront.SchemaSource, authn *auth.Authenticator, tracker *progress.Tracker, f flags, tlsConfig *tls.Config, logger *slog.Logger) error {
 
 	ln, err := net.Listen("tcp", f.httpAddr)
 	if err != nil {
@@ -139,8 +138,6 @@ func serveHTTP(ctx context.Context, handler proxy.Handler, schemas httpfront.Sch
 	case err := <-serveErr:
 		return fmt.Errorf("http server: %w", err)
 	case <-ctx.Done():
-	case <-group.Done():
-		stopErr = fmt.Errorf("%w: %w", errUpstreamExited, group.Err())
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)

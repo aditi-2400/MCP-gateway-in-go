@@ -94,9 +94,8 @@ var ErrStopped = errors.New("proxy: session stopped")
 // reading, lets in-flight requests reply as on client EOF (each still
 // bounded by CallTimeout), and returns ErrStopped. A nil stop never fires.
 //
-// The gateway stops a session this way when an upstream exits: a call that
-// was waiting on that upstream still gets its error reply, which cancelling
-// ctx would drop.
+// Use it to end a session from outside while still answering every request
+// already read, which cancelling ctx would not do.
 func (p *Proxy) ServeUntil(ctx context.Context, in io.Reader, out io.Writer, stop <-chan struct{}) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	s := &session{
@@ -181,7 +180,7 @@ func Forward(ctx context.Context, h Handler, timeout time.Duration, req *jsonrpc
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		msg = "upstream timed out"
-	case errors.Is(err, upstream.ErrClosed), errors.Is(err, breaker.ErrOpen):
+	case errors.Is(err, upstream.ErrClosed), errors.Is(err, upstream.ErrDown), errors.Is(err, breaker.ErrOpen):
 		msg = "upstream unavailable"
 	}
 	return jsonrpc.NewErrorResponse(&id, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: msg})

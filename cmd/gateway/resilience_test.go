@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -107,8 +106,9 @@ func TestShutdownWhileAnUpstreamHangs(t *testing.T) {
 }
 
 // An upstream that dies mid-call: the caller gets an error reply (not
-// silence), the call is in the audit log, and the gateway stops, naming the
-// upstream, as it does today for any upstream that exits.
+// silence), and the call is in the audit log. The gateway keeps running, the
+// other upstream is not affected, and the crashed one is back after a restart.
+// The call that crashed it is not retried.
 func TestUpstreamCrashMidCall(t *testing.T) {
 	cfg := writeConfig(t,
 		upstreamEntry{name: "crashy", command: fakeUpstreamBin, args: []string{"-crash-on", "echo"}},
@@ -122,21 +122,32 @@ func TestUpstreamCrashMidCall(t *testing.T) {
 	}
 	g.send(toolCall("2", "crashy__echo", `{"text":"hi"}`))
 	wantUpstreamUnavailable(t, g.next())
-
-	err := g.wait()
-	if !errors.Is(err, errUpstreamExited) || !strings.Contains(err.Error(), `"crashy"`) {
-		t.Fatalf("run() error = %v, want errUpstreamExited naming crashy", err)
+	g.send(toolCall("3", "fast__echo", `{"text":"hi"}`))
+	if resp := g.next(); resp.Error != nil {
+		t.Fatalf("fast__echo after crashy crashed: %v", resp.Error)
 	}
+
+	waitForLog(t, g.stderr, "upstream restarted")
+	g.send(toolCall("4", "crashy__add", `{"a":1,"b":2}`))
+	if resp := g.next(); resp.Error != nil {
+		t.Fatalf("crashy__add after the restart: %v", resp.Error)
+	}
+	stopGateway(t, g)
 	if decision, status := auditOutcome(t, cfg, "crashy__echo"); decision != "allowed" || status != "no_response" {
 		t.Errorf("audit row = %s, %s; want allowed, no_response", decision, status)
 	}
+	if n := strings.Count(g.stderr.String(), "upstream restarted"); n != 1 {
+		t.Errorf("crashy restarted %d times, want 1: the crashing call must not be retried", n)
+	}
 }
 
-// Over HTTP the server shuts down when an upstream dies, but it first lets
-// the request that was waiting on it get its reply.
+// The same over HTTP: an error reply for the call that was waiting, then the
+// upstream is back after its restart.
 func TestUpstreamCrashMidCallOverHTTP(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	cfg := writeConfig(t, upstreamEntry{name: "crashy", command: fakeUpstreamBin, args: []string{"-crash-on", "echo"}})
-	g := startGateway(t, context.Background(), "-config", cfg, "-http", "127.0.0.1:0")
+	g := startGateway(t, ctx, "-config", cfg, "-http", "127.0.0.1:0")
 	url := waitForHTTP(t, g.stderr)
 
 	status, resp := postMCP(t, url, "tools/call", "crashy__echo", toolCall("1", "crashy__echo", `{"text":"hi"}`))
@@ -145,8 +156,14 @@ func TestUpstreamCrashMidCallOverHTTP(t *testing.T) {
 	}
 	wantUpstreamUnavailable(t, resp)
 
-	if err := g.wait(); !errors.Is(err, errUpstreamExited) {
-		t.Fatalf("run() error = %v, want errUpstreamExited", err)
+	waitForLog(t, g.stderr, "upstream restarted")
+	status, resp = postMCP(t, url, "tools/call", "crashy__add", toolCall("2", "crashy__add", `{"a":1,"b":2}`))
+	if status != http.StatusOK || resp.Error != nil {
+		t.Fatalf("crashy__add after the restart: status %d, error %v", status, resp.Error)
+	}
+	cancel()
+	if err := g.wait(); err != nil {
+		t.Fatalf("run() error = %v, want nil on signal", err)
 	}
 	if decision, status := auditOutcome(t, cfg, "crashy__echo"); decision != "allowed" || status != "no_response" {
 		t.Errorf("audit row = %s, %s; want allowed, no_response", decision, status)

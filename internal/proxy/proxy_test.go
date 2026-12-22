@@ -209,6 +209,13 @@ func TestCallFailures(t *testing.T) {
 			wantMsg: "upstream unavailable",
 		},
 		{
+			name: "upstream down while it restarts",
+			call: func(context.Context, string, json.RawMessage) (*jsonrpc.Message, error) {
+				return nil, fmt.Errorf("router: fs: %w", upstream.ErrDown)
+			},
+			wantMsg: "upstream unavailable",
+		},
+		{
 			name: "open circuit breaker is unavailable",
 			call: func(context.Context, string, json.RawMessage) (*jsonrpc.Message, error) {
 				return nil, fmt.Errorf("router: fs: %w", breaker.ErrOpen)

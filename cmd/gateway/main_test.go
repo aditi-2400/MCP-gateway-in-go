@@ -336,15 +336,23 @@ func TestRunStopsCleanlyWhenContextCancelled(t *testing.T) {
 	}
 }
 
-func TestRunFailsWhenAnUpstreamExits(t *testing.T) {
+// An upstream that exits doesn't stop the gateway. It is restarted in the
+// background while the other upstream keeps answering.
+func TestRunKeepsGoingWhenAnUpstreamExits(t *testing.T) {
 	skipWithoutShell(t)
 	cfg := writeConfig(t, upstreamEntry{name: "steady", command: fakeUpstreamBin}, discoverThenExit)
 	g := startGateway(t, context.Background(), "-config", cfg)
 
-	err := g.wait()
-	if !errors.Is(err, errUpstreamExited) || !strings.Contains(err.Error(), `"flaky"`) {
-		t.Fatalf("run() error = %v, want errUpstreamExited naming \"flaky\"", err)
+	logs := waitForLog(t, g.stderr, "upstream exited, restarting")
+	if !strings.Contains(logs, "upstream=flaky") {
+		t.Errorf("restart log doesn't name flaky:\n%s", logs)
 	}
+	g.send(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{` + validMeta + `}}`)
+	resp := g.next()
+	if resp.Error != nil || !strings.Contains(string(resp.Result), `"name":"steady__echo"`) {
+		t.Fatalf("tools/list after flaky exited: result %s, error %v; want steady's tools", resp.Result, resp.Error)
+	}
+	stopGateway(t, g)
 }
 
 func TestRunRefusesToStartWhenAnUpstreamFails(t *testing.T) {

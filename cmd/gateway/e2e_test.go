@@ -248,13 +248,6 @@ func TestBinaryExitCodes(t *testing.T) {
 		}
 	})
 
-	t.Run("upstream exit exits 1", func(t *testing.T) {
-		g := startGatewayProcess(t, "-config", writeConfig(t, discoverThenExit))
-		if code := g.exitCode(); code != 1 {
-			t.Fatalf("exit code = %d, want 1\nstderr:\n%s", code, g.stderr)
-		}
-	})
-
 	t.Run("SIGTERM exits 0", func(t *testing.T) {
 		g := startGatewayProcess(t, "-config", fakeConfig(t, "fake"))
 		g.send(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{` + validMeta + `}}`)

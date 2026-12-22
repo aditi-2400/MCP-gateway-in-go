@@ -62,7 +62,7 @@ flowchart TD
 
 One gateway process serves either stdio or HTTP, picked with the `-http` flag.
 
-- **`cmd/gateway`** is the program. It reads the config file, starts every upstream, and runs the proxy on its own stdin and stdout. Logs go to stderr. It stops when the client closes stdin, on Ctrl+C or SIGTERM, or when any upstream exits.
+- **`cmd/gateway`** is the program. It reads the config file, starts every upstream, and runs the proxy on its own stdin and stdout. Logs go to stderr. It stops when the client closes stdin, or on Ctrl+C or SIGTERM. An upstream that exits is restarted in the background.
 - **`internal/config`** loads and checks the YAML config.
 
 - **`internal/jsonrpc`** parses and validates every message as untrusted input, and reads and writes one JSON message per line, with a size limit.
@@ -459,7 +459,7 @@ To run it yourself, close busy programs and run `make bench`. It takes several m
 - If an upstream stops reading its stdin, a write to it can block the caller.
 - Killing an upstream does not kill processes it started itself (no process groups yet).
 - Upstreams inherit the gateway's environment variables.
-- If an upstream exits while running, the gateway exits too (exit code 1, naming the upstream). There is no reconnect yet. Calls already in flight still get their replies first, over both stdio and HTTP; a call that was waiting on the dead upstream gets `-32603` "upstream unavailable".
+- If an upstream exits while running, the gateway keeps going and starts it again after 1s, then 2s, 4s and so on, up to 30s between tries. It never gives up. A call that was waiting on it gets `-32603` "upstream unavailable" and is not retried, since it may already have done its work. While it is down, its tools are left out of `tools/list` and calls to them get the same error at once. Pinning doesn't re-check its tools after a restart yet; that is the next piece of work.
 - Upstreams are started one after another, so startup time adds up with many upstreams.
 - A slow HTTP or stdio client can hold up an upstream's notifications, since they are written on that upstream's read loop.
 - The gateway doesn't support `subscriptions/listen` yet, so list-changed notifications don't reach clients.
