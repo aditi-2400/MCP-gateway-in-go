@@ -424,7 +424,7 @@ It needs `curl` for the metrics step, and uses port 19090 for it (`DEMO_METRICS_
 
 ## Benchmarks
 
-Measured with `make bench` on a MacBook Air (Apple M3, 8 cores, macOS), Go 1.26.4, at commit `027bdef` with no uncommitted changes. Every result, down to each single call's time, is saved in [bench/results](bench/results), and the numbers below come from the two `20261222T065050Z` files.
+Measured with `make bench` on a MacBook Air (Apple M3, 8 cores, macOS), Go 1.26.4, at commit `68301a7` with no uncommitted changes and other apps closed. Every result, down to each single call's time, is saved in [bench/results](bench/results), and the numbers below come from the two `20261222T070825Z` files.
 
 Each run has 5 rounds. The tables show the median round, with the lowest and highest round in brackets.
 
@@ -444,27 +444,28 @@ Added by the gateway over stdio, one call at a time (direct calls take about 22�
 
 | Policy | p50 | p99 |
 |---|---|---|
-| minimal | 49.4µs [48.2 to 55.0] | 166.2µs [157.7 to 203.4] |
-| realistic | 53.1µs [51.9 to 54.3] | 164.6µs [161.1 to 169.2] |
+| minimal | 48.8µs [47.7 to 49.0] | 158.9µs [150.8 to 163.9] |
+| realistic | 52.9µs [51.9 to 55.6] | 173.7µs [164.3 to 177.5] |
 
 HTTP throughput:
 
 | Clients | minimal calls/s | realistic calls/s | p99 (minimal / realistic) |
 |---|---|---|---|
-| 1 | 10,030 [9,969 to 10,095] | 9,429 [7,047 to 9,609] | 0.26ms / 0.27ms |
-| 8 | 18,108 [16,995 to 18,520] | 17,668 [17,283 to 18,053] | 6.0ms / 4.4ms |
-| 32 | 17,518 [17,016 to 17,757] | 17,300 [15,492 to 17,702] | 16.2ms / 16.3ms |
+| 1 | 10,346 [9,582 to 10,444] | 9,852 [9,599 to 9,902] | 0.25ms / 0.26ms |
+| 8 | 18,785 [14,201 to 19,465] | 17,825 [17,338 to 18,543] | 6.3ms / 6.9ms |
+| 32 | 19,858 [18,180 to 20,164] | 18,607 [17,556 to 19,015] | 14.3ms / 15.0ms |
 
-About 2.2 million HTTP calls in all. 64 were refused, all in one round of the realistic run at 32 clients, because the audit queue was full (see below).
+About 2.3 million HTTP calls in all. 64 were refused, all in one round of the minimal run at 32 clients, because the audit queue was full (see below).
 
 ### What the numbers say
 
-- The gateway adds about 0.05ms at p50 and under 0.21ms at p99 to a stdio call, in every round of both runs.
-- In this run the realistic policy's cost doesn't stand out from the noise: its ranges overlap with the minimal policy's at every point. An earlier run, at commit `61cd5be`, measured about 6µs and 7% of throughput for it.
-- Throughput stops growing at about 8 clients. Past that, more clients only make each call wait longer (p99 goes from about 5ms to 16ms).
+- The gateway adds about 0.05ms at p50 and under 0.18ms at p99 to a stdio call, in every round of both runs.
+- The realistic policy costs about 4µs per stdio call: the two p50 ranges don't overlap. Over HTTP its ranges overlap with the minimal policy's, so its effect on throughput is within the noise here.
+- The Week 5 features (timeouts, breakers, pinning, restarts) cost nothing measurable. Compared with a run at commit `61cd5be` from before them, stdio p50 is within about 1µs and HTTP throughput within 3%, and the ranges overlap.
+- Throughput barely grows past 8 clients (about 5% more at 32), while each call waits longer (p99 goes from about 6ms to 15ms).
 - The limit is the audit log. Measured on its own with `go test ./internal/audit -bench RecorderSQLite`, it saves about 30,000 to 37,000 entries/s on this laptop, while one upstream pipe handles about 120,000 calls/s (`go test ./internal/upstream -bench ConnCallsInParallel`). These two came from profiling at commit `7fcc2d6` and are not in the results files. Bigger batches and `synchronous=NORMAL` didn't help.
 - When calls come in faster than the log can save them, the audit queue fills and the gateway refuses calls with "audit log unavailable" instead of running them unrecorded. That is what the 64 refused calls were.
-- Compared with the run at `61cd5be` (before timeouts, breakers, pinning, and restarts), stdio latency is about the same and HTTP throughput is 6% lower at 8 clients and 13% lower at 32. The OS was updated between the two runs, so that difference can't be put on the new features alone. The older files are kept in `bench/results` for comparison.
+- Other programs running at the same time matter. A run at `027bdef` with other apps open (the `20261222T065050Z` files) was 1 to 12% slower over HTTP.
 
 ### Caveats
 
