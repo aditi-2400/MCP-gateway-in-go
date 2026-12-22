@@ -29,8 +29,11 @@ var errPinCheck = errors.New("pinning check failed")
 // Pins checks upstream tools against their approved versions, like
 // pinning.Checker. Tool names are the upstream's own, without the prefix.
 type Pins interface {
+	// Generation identifies the upstream's current process. It is read
+	// before fetching tools, and passed to Check with them.
+	Generation(upstream string) uint64
 	// Check returns the tools that may be shown and called.
-	Check(ctx context.Context, upstream string, tools []json.RawMessage) ([]json.RawMessage, error)
+	Check(ctx context.Context, upstream string, gen uint64, tools []json.RawMessage) ([]json.RawMessage, error)
 	// Status says where a tool stood at its upstream's last check.
 	Status(upstream, tool string) pinning.Status
 }
@@ -399,11 +402,15 @@ func (r *Router) ToolSchema(ctx context.Context, tool string, meta json.RawMessa
 // checkedTools lists one upstream's tools and keeps the ones pinning lets
 // through. A pinning failure wraps errPinCheck.
 func (r *Router) checkedTools(ctx context.Context, name string, up Upstream, meta json.RawMessage) ([]json.RawMessage, error) {
-	tools, err := r.fetchTools(ctx, up, meta)
-	if err != nil || r.pins == nil {
-		return tools, err
+	if r.pins == nil {
+		return r.fetchTools(ctx, up, meta)
 	}
-	passed, err := r.pins.Check(ctx, name, tools)
+	gen := r.pins.Generation(name)
+	tools, err := r.fetchTools(ctx, up, meta)
+	if err != nil {
+		return nil, err
+	}
+	passed, err := r.pins.Check(ctx, name, gen, tools)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errPinCheck, err)
 	}
@@ -558,13 +565,14 @@ func (b *breakerUpstream) Call(ctx context.Context, method string, params json.R
 
 // outcomeOf decides what a call says about the upstream's health. Any
 // answer, even an error reply, means it is alive. Running out of time or a
-// closed connection means it may not be. A client that cancelled, or an
-// error in the gateway's own code, says nothing about the upstream.
+// closed connection means it may not be. A client that cancelled, an error
+// in the gateway's own code, or a call refused while the upstream restarts
+// (it never reached a process) says nothing about the upstream.
 func outcomeOf(ctx context.Context, err error) breaker.Outcome {
 	switch {
 	case err == nil:
 		return breaker.Success
-	case errors.Is(ctx.Err(), context.Canceled):
+	case errors.Is(ctx.Err(), context.Canceled), errors.Is(err, upstream.ErrDown):
 		return breaker.Ignored
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, upstream.ErrClosed):
 		return breaker.Failure

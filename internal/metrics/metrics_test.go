@@ -200,3 +200,28 @@ func TestQuarantineMetrics(t *testing.T) {
 		`mcpgw_tool_quarantined_total{reason="new",upstream="fs"} 2`,
 	)
 }
+
+func TestUpstreamRestartMetrics(t *testing.T) {
+	m := newTestMetrics()
+	m.WatchUpstreams([]string{"fs", "github"})
+	wantLines(t, scrapeText(t, m),
+		`mcpgw_upstream_up{upstream="fs"} 1`,
+		`mcpgw_upstream_up{upstream="github"} 1`,
+		`mcpgw_upstream_restarts_total{result="ok",upstream="fs"} 0`,
+		`mcpgw_upstream_restarts_total{result="failed",upstream="fs"} 0`,
+	)
+
+	m.UpstreamExited("fs")
+	m.UpstreamRestartFailed("fs")
+	wantLines(t, scrapeText(t, m),
+		`mcpgw_upstream_up{upstream="fs"} 0`,
+		`mcpgw_upstream_up{upstream="github"} 1`,
+		`mcpgw_upstream_restarts_total{result="failed",upstream="fs"} 1`,
+	)
+
+	m.UpstreamRestarted("fs")
+	wantLines(t, scrapeText(t, m),
+		`mcpgw_upstream_up{upstream="fs"} 1`,
+		`mcpgw_upstream_restarts_total{result="ok",upstream="fs"} 1`,
+	)
+}

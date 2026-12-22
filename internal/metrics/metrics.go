@@ -58,6 +58,8 @@ type Metrics struct {
 	breakerOpened  *prometheus.CounterVec
 	breakerRefused *prometheus.CounterVec
 	quarantined    *prometheus.CounterVec
+	upstreamUp     *prometheus.GaugeVec
+	restarts       *prometheus.CounterVec
 }
 
 // New registers the metrics. knownTool says whether a tool name is real
@@ -101,8 +103,17 @@ func New(knownTool, knownAgent func(string) bool) *Metrics {
 			Namespace: namespace, Name: "tool_quarantined_total",
 			Help: "Tool versions quarantined, by upstream and reason (changed since approval, or new and not approved yet). Any increase needs a review.",
 		}, []string{"upstream", "reason"}),
+		upstreamUp: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: namespace, Name: "upstream_up",
+			Help: "1 while an upstream's process is running and taking calls, 0 while it is being restarted.",
+		}, []string{"upstream"}),
+		restarts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "upstream_restarts_total",
+			Help: "Attempts to restart an upstream that exited, by result (ok, or failed to start or pass its check).",
+		}, []string{"upstream", "result"}),
 	}
 	m.reg.MustRegister(m.calls, m.denials, m.duration, m.upstream, m.refused, m.breakerOpened, m.breakerRefused, m.quarantined,
+		m.upstreamUp, m.restarts,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
@@ -159,6 +170,33 @@ func (m *Metrics) WatchPinning(upstreams []string) {
 			m.quarantined.WithLabelValues(name, string(reason))
 		}
 	}
+}
+
+// WatchUpstreams marks every upstream as up and starts its restart counters
+// at 0. Call it once the upstreams have started. Upstream names come from
+// the config, so the labels stay bounded.
+func (m *Metrics) WatchUpstreams(upstreams []string) {
+	for _, name := range upstreams {
+		m.upstreamUp.WithLabelValues(name).Set(1)
+		m.restarts.WithLabelValues(name, "ok")
+		m.restarts.WithLabelValues(name, "failed")
+	}
+}
+
+// UpstreamExited marks an upstream as down.
+func (m *Metrics) UpstreamExited(upstream string) {
+	m.upstreamUp.WithLabelValues(upstream).Set(0)
+}
+
+// UpstreamRestarted marks an upstream as up again and counts the restart.
+func (m *Metrics) UpstreamRestarted(upstream string) {
+	m.restarts.WithLabelValues(upstream, "ok").Inc()
+	m.upstreamUp.WithLabelValues(upstream).Set(1)
+}
+
+// UpstreamRestartFailed counts one failed restart attempt.
+func (m *Metrics) UpstreamRestartFailed(upstream string) {
+	m.restarts.WithLabelValues(upstream, "failed").Inc()
 }
 
 // ToolQuarantined counts one newly quarantined tool version.

@@ -52,10 +52,13 @@ func (realClock) After(d time.Duration) <-chan time.Time { return time.After(d) 
 
 type supervisorOptions struct {
 	logger *slog.Logger
-	// onRestart runs after a restarted instance has passed its check and
-	// started taking calls.
-	onRestart func()
-	clock     clock
+	// onExit runs when the current instance exits, onRestart after a
+	// restarted instance has passed its check and started taking calls, and
+	// onRestartFailed after a restart that failed.
+	onExit          func()
+	onRestart       func()
+	onRestartFailed func()
+	clock           clock
 
 	initialDelay time.Duration
 	maxDelay     time.Duration
@@ -66,8 +69,10 @@ func (o supervisorOptions) withDefaults() supervisorOptions {
 	if o.logger == nil {
 		o.logger = slog.New(slog.DiscardHandler)
 	}
-	if o.onRestart == nil {
-		o.onRestart = func() {}
+	for _, hook := range []*func(){&o.onExit, &o.onRestart, &o.onRestartFailed} {
+		if *hook == nil {
+			*hook = func() {}
+		}
 	}
 	if o.clock == nil {
 		o.clock = realClock{}
@@ -192,6 +197,7 @@ func (s *Supervisor) run(inst instance) {
 		s.mu.Lock()
 		s.current = nil
 		s.mu.Unlock()
+		s.opts.onExit()
 		// Close reaps the exited process, so it doesn't stay a zombie.
 		exitErr := errors.Join(inst.Err(), inst.Close())
 		if s.opts.clock.Now().Sub(upSince) >= s.opts.resetAfter {
@@ -230,6 +236,7 @@ func (s *Supervisor) restart(attempt *int, exitErr error) (instance, bool) {
 		if err != nil {
 			delay = s.delay(*attempt)
 			logger.Warn("upstream restart failed", "error", err, "next_try_in", delay)
+			s.opts.onRestartFailed()
 			continue
 		}
 

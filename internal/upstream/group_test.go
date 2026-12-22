@@ -125,6 +125,8 @@ func TestGroupRestartsAMemberThatExits(t *testing.T) {
 	opts := fastOptions()
 	restarted := make(chan string, 10)
 	opts.OnRestart = func(name string) { restarted <- name }
+	exited := make(chan string, 10)
+	opts.OnExit = func(name string) { exited <- name }
 	g, err := StartGroup(testContext(t), []Spec{
 		{Name: "steady", Command: Command{Path: fakeUpstreamBin}},
 		{Name: "crashy", Command: Command{Path: fakeUpstreamBin, Args: []string{"-crash-on", "echo"}}},
@@ -150,6 +152,9 @@ func TestGroupRestartsAMemberThatExits(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("crashy was not restarted")
+	}
+	if len(exited) != 1 || <-exited != "crashy" {
+		t.Errorf("OnExit didn't run once for crashy")
 	}
 	if resp, err := crashy.Call(testContext(t), "tools/list", []byte(validParams)); err != nil || resp.Error != nil {
 		t.Fatalf("crashy after restart: %v, %v", resp, err)

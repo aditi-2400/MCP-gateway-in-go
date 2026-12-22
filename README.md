@@ -66,7 +66,7 @@ One gateway process serves either stdio or HTTP, picked with the `-http` flag.
 - **`internal/config`** loads and checks the YAML config.
 
 - **`internal/jsonrpc`** parses and validates every message as untrusted input, and reads and writes one JSON message per line, with a size limit.
-- **`internal/upstream`** starts each MCP server as a child process and checks it with `server/discover` before use. If any upstream fails to start, the gateway refuses to start. It gives each request its own ID and matches each response to the caller waiting for it. On shutdown it closes each child's stdin, then sends SIGTERM, then SIGKILL.
+- **`internal/upstream`** starts each MCP server as a child process and checks it with `server/discover` before use. If any upstream fails to start, the gateway refuses to start. If one exits later, the others keep working while it is started again after 1s, then 2s, 4s and so on, up to 30s between tries, and it only takes calls once the new process passes the same check. While it is down, its tools are left out of `tools/list` and calls to them get "upstream unavailable" at once. It gives each request its own ID and matches each response to the caller waiting for it. On shutdown it closes each child's stdin, then sends SIGTERM, then SIGKILL.
 - **`internal/proxy`** runs the client session. Each request runs on its own goroutine with a timeout, and the reply gets the client's original ID back. When a client cancels a request, the matching upstream call is cancelled.
 - **`internal/httpfront`** serves Streamable HTTP for 2026-07-28. Every message is its own `POST /mcp`, with no sessions. It checks `Origin` against an allowlist, checks that the `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, and `Mcp-Param-*` headers match the body, and answers with the spec's status codes. Closing the connection cancels the request.
 - **`internal/progress`** sends upstream progress notifications back to the request that asked for them. Clients choose their own progress tokens, so two clients can pick the same one; the gateway gives each upstream request its own token and maps it back, the same way it does with request IDs. Over HTTP, progress arrives as an SSE stream.
@@ -328,6 +328,7 @@ The gateway keeps a fingerprint of every tool: a SHA-256 of its name, title, des
 - A tool that goes back to its approved version works again, but the change stays listed for review.
 - A call to a tool that wasn't in the last list is refused without reaching the upstream, since it can't have been approved.
 - If the pins can't be read, that upstream's tools are left out and calls to them are refused.
+- After an upstream restarts, its tools are checked again before any call reaches the new process, since it may have come back different.
 
 The first time the gateway sees an upstream, all its tools wait for review, so a server that is already compromised doesn't get approved without anyone looking. For servers you control, like a local dev server or the fake one, `pinning: {trust_on_first_use: true}` approves that first set automatically. Later changes are still caught. The startup log shows `trust_on_first_use=true` for those upstreams.
 
@@ -362,10 +363,12 @@ Pinning tells you a tool changed since you trusted it. It can't tell whether a t
 | `mcpgw_upstream_breaker_opened_total` | upstream | times the breaker opened, including after a failed trial call |
 | `mcpgw_upstream_breaker_refused_total` | upstream | calls the breaker refused without contacting the upstream |
 | `mcpgw_tool_quarantined_total` | upstream, reason | tool versions quarantined; reason is `changed` (differs from the approved version) or `new` (never approved) |
+| `mcpgw_upstream_up` | upstream | 1 while the upstream's process is running, 0 while it is being restarted |
+| `mcpgw_upstream_restarts_total` | upstream, result | restart attempts after an upstream exited; result is `ok` or `failed` |
 
 Go runtime and process metrics (`go_*`, `process_*`) are included too.
 
-An alert on `max(mcpgw_upstream_breaker_state{state="open"}) == 1` fires while any upstream is cut off, and one on `increase(mcpgw_tool_quarantined_total{reason="changed"}[5m]) > 0` fires when a server changes a tool that was already approved.
+An alert on `max(mcpgw_upstream_breaker_state{state="open"}) == 1` fires while any upstream is cut off, `min(mcpgw_upstream_up) == 0` while one is down and restarting, and one on `increase(mcpgw_tool_quarantined_total{reason="changed"}[5m]) > 0` fires when a server changes a tool that was already approved.
 
 The counts come from the audit layer, so metrics and the audit log always count the same calls. Comparing the two time histograms shows how much time the gateway itself adds.
 
@@ -459,7 +462,8 @@ To run it yourself, close busy programs and run `make bench`. It takes several m
 - If an upstream stops reading its stdin, a write to it can block the caller.
 - Killing an upstream does not kill processes it started itself (no process groups yet).
 - Upstreams inherit the gateway's environment variables.
-- If an upstream exits while running, the gateway keeps going and starts it again after 1s, then 2s, 4s and so on, up to 30s between tries. It never gives up. A call that was waiting on it gets `-32603` "upstream unavailable" and is not retried, since it may already have done its work. While it is down, its tools are left out of `tools/list` and calls to them get the same error at once. Pinning doesn't re-check its tools after a restart yet; that is the next piece of work.
+- A call that was waiting on an upstream when it crashed gets `-32603` "upstream unavailable" and is not retried, since it may already have done its work (sent an email, say). The agent can't tell whether it did, and may try again on its own.
+- An upstream that keeps crashing is restarted forever, every 30s at most. Watch `mcpgw_upstream_up` and the restart warnings in the log.
 - Upstreams are started one after another, so startup time adds up with many upstreams.
 - A slow HTTP or stdio client can hold up an upstream's notifications, since they are written on that upstream's read loop.
 - The gateway doesn't support `subscriptions/listen` yet, so list-changed notifications don't reach clients.

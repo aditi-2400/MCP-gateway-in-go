@@ -84,24 +84,10 @@ func New(h Handler, opts Options) *Proxy {
 // Reading in cannot be interrupted, so if Serve returns because ctx is done,
 // one goroutine stays blocked on in until it is closed.
 func (p *Proxy) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
-	return p.ServeUntil(ctx, in, out, nil)
-}
-
-// ErrStopped is returned by ServeUntil after its stop channel closed.
-var ErrStopped = errors.New("proxy: session stopped")
-
-// ServeUntil is Serve with a graceful stop. When stop is closed, it stops
-// reading, lets in-flight requests reply as on client EOF (each still
-// bounded by CallTimeout), and returns ErrStopped. A nil stop never fires.
-//
-// Use it to end a session from outside while still answering every request
-// already read, which cancelling ctx would not do.
-func (p *Proxy) ServeUntil(ctx context.Context, in io.Reader, out io.Writer, stop <-chan struct{}) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	s := &session{
 		p:        p,
 		ctx:      ctx,
-		stop:     stop,
 		fail:     cancel,
 		w:        jsonrpc.NewWriter(out),
 		inflight: make(map[jsonrpc.ID]context.CancelFunc),
@@ -110,13 +96,10 @@ func (p *Proxy) ServeUntil(ctx context.Context, in io.Reader, out io.Writer, sto
 	defer p.setClient(nil)
 
 	err := s.run(jsonrpc.NewReader(in, p.maxMessageSize))
-	switch {
-	case err == nil:
+	if err == nil {
 		// Client EOF. It may still be reading, so let in-flight requests reply.
 		s.drain()
 		err = context.Cause(ctx)
-	case errors.Is(err, ErrStopped):
-		s.drain()
 	}
 	// Nobody will read replies to in-flight requests now, so stop them.
 	cancel(err)
@@ -211,7 +194,6 @@ func ForwardWithProgress(ctx context.Context, h Handler, timeout time.Duration, 
 type session struct {
 	p    *Proxy
 	ctx  context.Context
-	stop <-chan struct{} // closed when the session should end gracefully
 	fail context.CancelCauseFunc
 	w    *jsonrpc.Writer
 	wg   sync.WaitGroup
@@ -231,8 +213,6 @@ func (s *session) run(r *jsonrpc.Reader) error {
 		select {
 		case <-s.ctx.Done():
 			return context.Cause(s.ctx)
-		case <-s.stop:
-			return ErrStopped
 		case rr, ok := <-msgs:
 			if !ok {
 				return context.Cause(s.ctx)

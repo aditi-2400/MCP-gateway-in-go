@@ -42,9 +42,13 @@ type Options struct {
 	Logger *slog.Logger
 	// Stderr receives the child process's stderr (Process only). Defaults to os.Stderr.
 	Stderr io.Writer
-	// OnRestart runs after a Group member that exited was started again and
-	// passed its check (Group only). It gets the member's name.
-	OnRestart func(upstream string)
+	// Group only, each given the member's name: OnExit runs when a member's
+	// process exits, OnRestart after a new one passed its check and takes
+	// calls, and OnRestartFailed after a try that failed. They run on the
+	// member's restart goroutine, so they must not block.
+	OnExit          func(upstream string)
+	OnRestart       func(upstream string)
+	OnRestartFailed func(upstream string)
 
 	// restartDelay overrides RestartInitialDelay, so tests don't wait 1s.
 	restartDelay time.Duration

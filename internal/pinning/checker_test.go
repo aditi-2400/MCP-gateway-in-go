@@ -72,7 +72,7 @@ func namesOf(t *testing.T, tools []json.RawMessage) []string {
 
 func (f checkerFixture) check(t *testing.T, upstream string, tools ...string) []string {
 	t.Helper()
-	passed, err := f.c.Check(context.Background(), upstream, toolsOf(tools...))
+	passed, err := f.c.Check(context.Background(), upstream, f.c.Generation(upstream), toolsOf(tools...))
 	if err != nil {
 		t.Fatalf("Check(%s): %v", upstream, err)
 	}
@@ -258,7 +258,7 @@ func TestCheckerFailsClosed(t *testing.T) {
 			f.check(t, "fs", readV1, writeV1)
 
 			tc.breakStore(store)
-			passed, err := f.c.Check(context.Background(), "fs", toolsOf(tc.tools...))
+			passed, err := f.c.Check(context.Background(), "fs", 0, toolsOf(tc.tools...))
 			if !errors.Is(err, errBroken) || passed != nil {
 				t.Fatalf("Check = %v, %v; want nil and the store error", passed, err)
 			}
@@ -277,7 +277,7 @@ func TestCheckerCancelledCheckKeepsLastResult(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	store.failLoad = true // as a store would fail on a cancelled ctx
-	if _, err := f.c.Check(ctx, "fs", toolsOf(readV1)); err == nil {
+	if _, err := f.c.Check(ctx, "fs", 0, toolsOf(readV1)); err == nil {
 		t.Fatal("Check with a failing store returned no error")
 	}
 	f.wantStatus(t, "fs", "read", Approved)
@@ -333,7 +333,7 @@ func TestCheckerConcurrentUse(t *testing.T) {
 			if i%2 == 1 {
 				tools = toolsOf(readV2, writeV1)
 			}
-			if _, err := f.c.Check(context.Background(), "fs", tools); err != nil {
+			if _, err := f.c.Check(context.Background(), "fs", 0, tools); err != nil {
 				t.Error(err)
 			}
 		})
@@ -398,4 +398,31 @@ func TestStatusString(t *testing.T) {
 			t.Errorf("%d.String() = %q, want %q", int(status), got, want)
 		}
 	}
+}
+
+func TestCheckerForget(t *testing.T) {
+	f := newChecker(t, NewMemoryStore(), "fs")
+	f.check(t, "fs", readV1)
+	f.check(t, "db", readV1)
+	f.c.Forget("fs")
+	f.wantStatus(t, "fs", "read", Unchecked)
+	f.wantStatus(t, "db", "read", Quarantined) // other upstreams keep their result
+	f.check(t, "fs", readV1)
+	f.wantStatus(t, "fs", "read", Approved)
+}
+
+// A check of tools fetched before Forget must not set statuses for the new
+// process. The tools stay Unchecked, so the next call checks again.
+func TestCheckerDropsCheckFromBeforeForget(t *testing.T) {
+	f := newChecker(t, NewMemoryStore(), "fs")
+	f.check(t, "fs", readV1)
+	gen := f.c.Generation("fs")
+	f.c.Forget("fs")
+	if f.c.Generation("fs") == gen {
+		t.Fatal("Forget didn't change the generation")
+	}
+	if _, err := f.c.Check(context.Background(), "fs", gen, toolsOf(readV1)); err != nil {
+		t.Fatal(err)
+	}
+	f.wantStatus(t, "fs", "read", Unchecked)
 }

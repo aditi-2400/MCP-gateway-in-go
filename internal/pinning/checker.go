@@ -87,6 +87,9 @@ type Checker struct {
 	// store.
 	mu       sync.RWMutex
 	statuses map[string]map[string]Status
+	// generations counts Forget calls per upstream. A check only keeps its
+	// result if the count didn't change since its tools were fetched.
+	generations map[string]uint64
 }
 
 // NewChecker returns a Checker that keeps pins in store.
@@ -107,6 +110,7 @@ func NewChecker(store Store, opts CheckerOptions) (*Checker, error) {
 		logger:          opts.Logger,
 		onQuarantine:    opts.OnQuarantine,
 		statuses:        map[string]map[string]Status{},
+		generations:     map[string]uint64{},
 	}, nil
 }
 
@@ -125,8 +129,28 @@ func (c *Checker) Status(upstream, tool string) Status {
 	return Unknown
 }
 
+// Generation identifies the upstream's current process for Check. Read it
+// before fetching the tools you pass to Check.
+func (c *Checker) Generation(upstream string) uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.generations[upstream]
+}
+
+// Forget drops the upstream's last check result, so its tools are Unchecked
+// until the next check. Call it when the upstream restarts: the new process
+// may list different tools. Checks of tools fetched before Forget still
+// save pending versions and alert, but their result is not kept.
+func (c *Checker) Forget(upstream string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.generations[upstream]++
+	delete(c.statuses, upstream)
+}
+
 // Check takes one upstream's tools from tools/list, with the upstream's own
-// names, and returns the ones that may be shown and called. A tool passes
+// names, and returns the ones that may be shown and called. gen is the
+// upstream's Generation from before the tools were fetched. A tool passes
 // only if it matches its approved version; any other tool is quarantined.
 // The first time an upstream is seen nothing is approved yet, unless it is
 // in TrustOnFirstUse, in which case all its current tools are approved.
@@ -135,7 +159,7 @@ func (c *Checker) Status(upstream, tool string) Status {
 // On a store error it returns the error and nothing passes: the upstream's
 // earlier result is forgotten, so calls fail closed until a check works. If
 // ctx is done, the earlier result is kept, since nothing new was learned.
-func (c *Checker) Check(ctx context.Context, upstream string, tools []json.RawMessage) (passed []json.RawMessage, err error) {
+func (c *Checker) Check(ctx context.Context, upstream string, gen uint64, tools []json.RawMessage) (passed []json.RawMessage, err error) {
 	defer func() {
 		if err != nil && ctx.Err() == nil {
 			c.mu.Lock()
@@ -159,7 +183,7 @@ func (c *Checker) Check(ctx context.Context, upstream string, tools []json.RawMe
 		switch err := c.store.Trust(ctx, upstream, approve, c.now()); {
 		case err == nil && trustAll:
 			c.logger.Info("upstream trusted on first sight", "upstream", upstream, "tools", len(pins))
-			c.setStatuses(upstream, names, nil)
+			c.setStatuses(upstream, gen, names, nil)
 			return raws, nil
 		case err == nil:
 			// records is empty, so the loop below quarantines every tool.
@@ -189,7 +213,7 @@ func (c *Checker) Check(ctx context.Context, upstream string, tools []json.RawMe
 		}
 		quarantined = append(quarantined, name)
 	}
-	c.setStatuses(upstream, approved, quarantined)
+	c.setStatuses(upstream, gen, approved, quarantined)
 	return passed, nil
 }
 
@@ -220,7 +244,9 @@ func (c *Checker) alert(upstream, tool string, reason Reason) {
 	}
 }
 
-func (c *Checker) setStatuses(upstream string, approved, quarantined []string) {
+// setStatuses keeps a check's result, unless the upstream was forgotten
+// since its tools were fetched: then they may be the old process's tools.
+func (c *Checker) setStatuses(upstream string, gen uint64, approved, quarantined []string) {
 	statuses := make(map[string]Status, len(approved)+len(quarantined))
 	for _, name := range approved {
 		statuses[name] = Approved
@@ -230,6 +256,10 @@ func (c *Checker) setStatuses(upstream string, approved, quarantined []string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.generations[upstream] != gen {
+		c.logger.Info("dropping check of tools listed before the upstream restarted", "upstream", upstream)
+		return
+	}
 	c.statuses[upstream] = statuses
 }
 

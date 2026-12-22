@@ -52,6 +52,9 @@ func TestBreakerCountsOnlyUpstreamFailures(t *testing.T) {
 		}, want: breaker.Closed},
 		{name: "timed out", answer: func(context.Context) (*jsonrpc.Message, error) { return nil, context.DeadlineExceeded }, want: breaker.Open},
 		{name: "connection closed", answer: func(context.Context) (*jsonrpc.Message, error) { return nil, upstream.ErrClosed }, want: breaker.Open},
+		// Refused while the upstream restarts: no process was asked, so the
+		// breaker must not open and then refuse the new, healthy process.
+		{name: "down while restarting", answer: func(context.Context) (*jsonrpc.Message, error) { return nil, upstream.ErrDown }, want: breaker.Closed},
 		// What gateway shutdown looks like: the request is cancelled and the
 		// connection closes at the same time. That says nothing about the
 		// upstream's health.

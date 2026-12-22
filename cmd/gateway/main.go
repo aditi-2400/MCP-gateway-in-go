@@ -286,11 +286,26 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		logger.Debug("dropping upstream notification before proxy start", "method", msg.Method)
 	}
 
-	group, err := upstream.StartGroup(ctx, upstreamSpecs(cfg), upstream.Options{
-		OnNotification: forward,
-		Logger:         logger.With("component", "upstream"),
-		Stderr:         stderr,
-	})
+	// Every upstream call goes through tracing.WrapUpstream, even with
+	// tracing off: it removes the trace keys a client put in _meta, which are
+	// untrusted, before anything reaches an upstream. Span names need the
+	// router's tool list, and the router is built from the wrapped upstreams,
+	// so knownTool reads rt once it is set; no call runs before that.
+	var rt *router.Router
+	knownTool := func(name string) bool { return rt.KnownTool(name) }
+	// Metrics and pinning exist before the upstreams start, so a restart can
+	// report to both from the first moment. Metrics are nil without -metrics.
+	var m *metrics.Metrics
+	if metricsLn != nil {
+		m = metrics.New(knownTool, knownAgents(cfg))
+	}
+	pins, err := newPins(pinStore, cfg, logger, m)
+	if err != nil {
+		stopTracing()
+		return errors.Join(err, closeAudit())
+	}
+
+	group, err := upstream.StartGroup(ctx, upstreamSpecs(cfg), upstreamOptions(forward, pins, m, logger, stderr))
 	if err != nil {
 		stopTracing()
 		return errors.Join(err, closeAudit())
@@ -307,24 +322,10 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		logger.Info("upstream started", attrs...)
 	}
 
-	// Every upstream call goes through tracing.WrapUpstream, even with
-	// tracing off: it removes the trace keys a client put in _meta, which are
-	// untrusted, before anything reaches an upstream. Span names need the
-	// router's tool list, and the router is built from the wrapped upstreams,
-	// so knownTool reads rt once it is set; no call runs before that.
-	var rt *router.Router
-	knownTool := func(name string) bool { return rt.KnownTool(name) }
-	// Metrics exist before the breakers, so each breaker can count into
-	// them from the start. Nil without -metrics.
-	var m *metrics.Metrics
-	if metricsLn != nil {
-		m = metrics.New(knownTool, knownAgents(cfg))
+	if m != nil {
+		m.WatchUpstreams(upstreamNames(cfg))
 	}
-	pins, err := newPins(pinStore, cfg, logger, m)
-	var named []router.Named
-	if err == nil {
-		named, err = routes(group, cfg, tracer, knownTool, logger, m)
-	}
+	named, err := routes(group, cfg, tracer, knownTool, logger, m)
 	if err == nil {
 		rt, err = router.New(named, router.Options{Logger: logger.With("component", "router"), Pins: pins})
 	}
@@ -478,7 +479,36 @@ func breakerOptions(upstream string, s breaker.Settings, logger *slog.Logger, m 
 	}
 }
 
-// breakersOf maps each upstream name to its breaker, for the metrics.
+// upstreamOptions sets up the upstream group. When an upstream restarts,
+// pinning forgets its tools, so the new process's tools are checked before
+// any call reaches them. m may be nil (no -metrics).
+func upstreamOptions(forward func(*jsonrpc.Message), pins *pinning.Checker, m *metrics.Metrics, logger *slog.Logger, stderr io.Writer) upstream.Options {
+	opts := upstream.Options{
+		OnNotification: forward,
+		Logger:         logger.With("component", "upstream"),
+		Stderr:         stderr,
+		OnRestart: func(name string) {
+			pins.Forget(name)
+			if m != nil {
+				m.UpstreamRestarted(name)
+			}
+		},
+	}
+	if m != nil {
+		opts.OnExit = m.UpstreamExited
+		opts.OnRestartFailed = m.UpstreamRestartFailed
+	}
+	return opts
+}
+
+func upstreamNames(cfg *config.Config) []string {
+	names := make([]string, len(cfg.Upstreams))
+	for i, u := range cfg.Upstreams {
+		names[i] = u.Name
+	}
+	return names
+}
+
 // newPins builds the tool pinning checker. Upstreams set to
 // trust_on_first_use skip review the first time they are seen; every other
 // upstream's tools wait for `gateway pins approve`. With metrics, each newly
@@ -500,6 +530,7 @@ func newPins(store pinning.Store, cfg *config.Config, logger *slog.Logger, m *me
 	return pinning.NewChecker(store, opts)
 }
 
+// breakersOf maps each upstream name to its breaker, for the metrics.
 func breakersOf(named []router.Named) map[string]*breaker.Breaker {
 	out := make(map[string]*breaker.Breaker, len(named))
 	for _, n := range named {

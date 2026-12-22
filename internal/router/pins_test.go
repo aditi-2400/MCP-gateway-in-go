@@ -279,7 +279,9 @@ func TestPinnedCallCancelledDuringCheck(t *testing.T) {
 // stuckPins never gets past Unchecked, as if another check kept failing.
 type stuckPins struct{}
 
-func (stuckPins) Check(_ context.Context, _ string, tools []json.RawMessage) ([]json.RawMessage, error) {
+func (stuckPins) Generation(string) uint64 { return 0 }
+
+func (stuckPins) Check(_ context.Context, _ string, _ uint64, tools []json.RawMessage) ([]json.RawMessage, error) {
 	return tools, nil
 }
 
@@ -292,5 +294,68 @@ func TestPinnedCallStillUncheckedFailsClosed(t *testing.T) {
 	wantCode(t, resp, jsonrpc.CodeInternalError)
 	if noted.Decision != note.Denied || fs.gotToolsCall() {
 		t.Errorf("noted %+v, upstream calls %v; want denied and no call", noted, fs.calls())
+	}
+}
+
+// A down upstream (restarting) is left out of tools/list; the others are
+// still listed.
+func TestListLeavesOutADownUpstream(t *testing.T) {
+	fs := serving(readV1)
+	db := serving(writeV1)
+	db.listErr = upstream.ErrDown
+	r := newPinnedRouter(t, newPins(t, pinning.NewMemoryStore(), "fs", "db"),
+		Named{Name: "fs", Upstream: fs}, Named{Name: "db", Upstream: db})
+	if got := toolNames(t, r); !slices.Equal(got, []string{"fs__read"}) {
+		t.Fatalf("list with db down = %v, want only fs__read", got)
+	}
+}
+
+// restartingServer is a toolServer that "restarts" (Forget) while it
+// answers its next tools/list, so the list it returns is the old process's.
+type restartingServer struct {
+	*toolServer
+	pins    *pinning.Checker
+	restart bool
+}
+
+func (s *restartingServer) Call(ctx context.Context, method string, params json.RawMessage) (*jsonrpc.Message, error) {
+	resp, err := s.toolServer.Call(ctx, method, params)
+	if method == "tools/list" && s.restart {
+		s.restart = false
+		s.pins.Forget("fs")
+	}
+	return resp, err
+}
+
+// After a restart the upstream's tools are checked again before any call.
+// A check of tools listed before the restart doesn't count: the call fails
+// closed, and the next one checks the new process's tools.
+func TestPinsCheckAgainAfterARestart(t *testing.T) {
+	pins := newPins(t, pinning.NewMemoryStore(), "fs")
+	fs := &restartingServer{toolServer: serving(readV1), pins: pins}
+	r := newPinnedRouter(t, pins, Named{Name: "fs", Upstream: fs})
+	toolNames(t, r)
+
+	// The new process lists a changed read.
+	pins.Forget("fs")
+	fs.serve(readV2)
+	resp, n := callTool(t, r, "fs__read")
+	if resp.Error == nil || !strings.Contains(resp.Error.Message, "waiting for review") || fs.gotToolsCall() {
+		t.Fatalf("call after restart: error %v, forwarded %v; want waiting for review, not forwarded", resp.Error, fs.gotToolsCall())
+	}
+	if n.Reason != pinning.QuarantinedReason {
+		t.Errorf("noted reason %q, want %q", n.Reason, pinning.QuarantinedReason)
+	}
+
+	// Restart again, this time while the call's own check is listing tools.
+	fs.serve(readV1)
+	pins.Forget("fs")
+	fs.restart = true
+	resp, _ = callTool(t, r, "fs__read")
+	if resp.Error == nil || !strings.Contains(resp.Error.Message, "could not check") || fs.gotToolsCall() {
+		t.Fatalf("call checked against a pre-restart list: error %v, forwarded %v; want could not check", resp.Error, fs.gotToolsCall())
+	}
+	if resp, _ = callTool(t, r, "fs__read"); resp.Error != nil || !fs.gotToolsCall() {
+		t.Fatalf("call after a clean check: error %v, forwarded %v; want it forwarded", resp.Error, fs.gotToolsCall())
 	}
 }

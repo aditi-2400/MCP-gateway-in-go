@@ -157,14 +157,19 @@ type supervisorHarness struct {
 	clock     *fakeClock
 	starter   *fakeStarter
 	restarted chan struct{}
+	exited    chan struct{}
+	failed    chan struct{}
 }
 
 func newHarness(t *testing.T, first instance) *supervisorHarness {
 	t.Helper()
-	h := &supervisorHarness{clock: newFakeClock(), starter: newFakeStarter(), restarted: make(chan struct{}, 10)}
+	h := &supervisorHarness{clock: newFakeClock(), starter: newFakeStarter(),
+		restarted: make(chan struct{}, 10), exited: make(chan struct{}, 10), failed: make(chan struct{}, 10)}
 	h.sup = newSupervisor(first, h.starter.start, supervisorOptions{
-		clock:     h.clock,
-		onRestart: func() { h.restarted <- struct{}{} },
+		clock:           h.clock,
+		onRestart:       func() { h.restarted <- struct{}{} },
+		onExit:          func() { h.exited <- struct{}{} },
+		onRestartFailed: func() { h.failed <- struct{}{} },
 	})
 	t.Cleanup(func() { _ = h.sup.Close() })
 	return h
@@ -208,6 +213,9 @@ func TestSupervisorRestartsAfterCrash(t *testing.T) {
 	if !first.wasClosed() {
 		t.Error("exited instance was not closed, so its process would not be reaped")
 	}
+	if len(h.exited) != 1 {
+		t.Errorf("onExit ran %d times, want 1", len(h.exited))
+	}
 	// Down: calls fail at once, before the restart.
 	if _, err := h.sup.Call(context.Background(), "tools/list", nil); !errors.Is(err, ErrDown) {
 		t.Fatalf("Call() while down error = %v, want ErrDown", err)
@@ -237,6 +245,11 @@ func TestSupervisorBackoffGrowsAndIsCapped(t *testing.T) {
 	}
 	if _, err := h.sup.Call(context.Background(), "tools/list", nil); !errors.Is(err, ErrDown) {
 		t.Errorf("Call() after failed restarts error = %v, want ErrDown", err)
+	}
+	// The last failure's hook runs before the next wait starts.
+	h.clock.nextWait(t)
+	if len(h.failed) != len(want) || len(h.restarted) != 0 {
+		t.Errorf("onRestartFailed ran %d times and onRestart %d, want %d and 0", len(h.failed), len(h.restarted), len(want))
 	}
 }
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -167,5 +169,61 @@ func TestUpstreamCrashMidCallOverHTTP(t *testing.T) {
 	}
 	if decision, status := auditOutcome(t, cfg, "crashy__echo"); decision != "allowed" || status != "no_response" {
 		t.Errorf("audit row = %s, %s; want allowed, no_response", decision, status)
+	}
+}
+
+// A restarted upstream may come back with different tools, so pinning
+// checks them again before any call. Here the new process has a poisoned
+// echo: the next call to it is refused and audited, and tools/list hides it.
+func TestRestartedUpstreamIsCheckedAgain(t *testing.T) {
+	skipWithoutShell(t)
+	marker := filepath.Join(t.TempDir(), "poison")
+	// Starts the fake upstream, with echo poisoned once the marker exists.
+	script := `if [ -e "$0" ]; then exec "$1" -crash-on add -poison echo; else exec "$1" -crash-on add; fi`
+	cfg := writeConfig(t, upstreamEntry{name: "shifty", command: "sh", args: []string{"-c", script, marker, fakeUpstreamBin}})
+	g := startGateway(t, context.Background(), "-config", cfg, "-metrics", "127.0.0.1:0")
+	metricsURL := waitForMetrics(t, g.stderr) + "/metrics"
+
+	g.send(toolCall("1", "shifty__echo", `{"text":"hi"}`))
+	if resp := g.next(); resp.Error != nil {
+		t.Fatalf("echo before the restart: %v", resp.Error)
+	}
+
+	if err := os.WriteFile(marker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g.send(toolCall("2", "shifty__add", `{"a":1,"b":2}`))
+	wantUpstreamUnavailable(t, g.next())
+	// The exit is counted before the 1s restart wait is logged.
+	waitForLog(t, g.stderr, "upstream exited, restarting")
+	wantMetric(t, metricsURL, `mcpgw_upstream_up{upstream="shifty"} 0`)
+	waitForLog(t, g.stderr, "upstream restarted")
+
+	g.send(toolCall("3", "shifty__echo", `{"text":"hi"}`))
+	if resp := g.next(); resp.Error == nil || !strings.Contains(resp.Error.Message, "waiting for review") {
+		t.Fatalf("echo after a poisoned restart: result %s, error %v; want waiting for review", resp.Result, resp.Error)
+	}
+	g.send(`{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{` + validMeta + `}}`)
+	if resp := g.next(); resp.Error != nil || strings.Contains(string(resp.Result), "shifty__echo") || !strings.Contains(string(resp.Result), "shifty__add") {
+		t.Fatalf("tools/list after the restart = %s, %v; want add without echo", resp.Result, resp.Error)
+	}
+	for _, want := range []string{
+		`mcpgw_upstream_up{upstream="shifty"} 1`,
+		`mcpgw_upstream_restarts_total{result="ok",upstream="shifty"} 1`,
+		`mcpgw_upstream_restarts_total{result="failed",upstream="shifty"} 0`,
+		`mcpgw_tool_quarantined_total{reason="changed",upstream="shifty"} 1`,
+	} {
+		wantMetric(t, metricsURL, want)
+	}
+	stopGateway(t, g)
+	if !strings.Contains(g.stderr.String(), "definition changed since it was approved") {
+		t.Errorf("no quarantine warning in the log:\n%s", g.stderr)
+	}
+}
+
+func wantMetric(t *testing.T, url, line string) {
+	t.Helper()
+	if _, text := scrape(t, http.MethodGet, url); !strings.Contains(text, line+"\n") {
+		t.Errorf("metrics have no %q", line)
 	}
 }

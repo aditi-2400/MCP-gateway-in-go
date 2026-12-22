@@ -72,15 +72,17 @@ func StartGroup(ctx context.Context, specs []Spec, opts Options) (*Group, error)
 	g := &Group{members: make([]Member, len(specs))}
 	for i, spec := range specs {
 		g.members[i] = Member{Name: spec.Name, Upstream: newSupervisor(firsts[i], starters[i], supervisorOptions{
-			logger:       opts.Logger.With("upstream", spec.Name),
-			onRestart:    onRestartFor(spec.Name, opts.OnRestart),
-			initialDelay: opts.restartDelay,
+			logger:          opts.Logger.With("upstream", spec.Name),
+			onExit:          hookFor(spec.Name, opts.OnExit),
+			onRestart:       hookFor(spec.Name, opts.OnRestart),
+			onRestartFailed: hookFor(spec.Name, opts.OnRestartFailed),
+			initialDelay:    opts.restartDelay,
 		})}
 	}
 	return g, nil
 }
 
-func onRestartFor(name string, hook func(string)) func() {
+func hookFor(name string, hook func(string)) func() {
 	if hook == nil {
 		return nil
 	}
