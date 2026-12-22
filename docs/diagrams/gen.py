@@ -209,7 +209,7 @@ DIAGRAMS = {
         ],
     },
     "week5-flow": {
-        "title": "Week 5 (so far): protecting against slow, broken, or changed servers",
+        "title": "Week 5: protecting against slow, broken, crashed, or changed servers",
         "rows": [
             CLIENTS, TRANSPORT_AUTH,
             R(N("check", "Audit", "reserve slot, record outcome"),
@@ -226,6 +226,8 @@ DIAGRAMS = {
               left=[N("refusal", "Refused at once", "\"upstream unavailable\"", "tools leave tools/list", edge="open")]),
             R(N("resilience", "Per-upstream timeout", "from the config, never retried"),
               left=[N("refusal", "Error reply", "\"upstream timed out\"", "counts for the breaker", edge="too slow")]),
+            R(N("resilience", "Restart supervisor", "one per upstream", "restarts a crashed server: 1s, 2s ... 30s"),
+              left=[N("refusal", "Down while restarting", "\"upstream unavailable\"", "tools leave tools/list", edge="crashed")]),
             UPSTREAMS,
         ],
     },

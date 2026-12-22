@@ -90,6 +90,9 @@ type Checker struct {
 	// generations counts Forget calls per upstream. A check only keeps its
 	// result if the count didn't change since its tools were fetched.
 	generations map[string]uint64
+	// alerted holds the last pending hash alerted on per upstream and tool,
+	// so two checks running at once alert on a change only once.
+	alerted map[toolKey]string
 }
 
 // NewChecker returns a Checker that keeps pins in store.
@@ -111,6 +114,7 @@ func NewChecker(store Store, opts CheckerOptions) (*Checker, error) {
 		onQuarantine:    opts.OnQuarantine,
 		statuses:        map[string]map[string]Status{},
 		generations:     map[string]uint64{},
+		alerted:         map[toolKey]string{},
 	}, nil
 }
 
@@ -223,7 +227,10 @@ func (c *Checker) quarantine(ctx context.Context, upstream, tool string, pin Pin
 	if err := c.store.Quarantine(ctx, upstream, tool, pin, c.now()); err != nil {
 		return fmt.Errorf("pinning: check %s: %w", upstream, err)
 	}
-	if record.Pending != nil && record.Pending.Hash == pin.Hash {
+	// A version that was already pending when the check began, or that a
+	// check running at the same time already alerted on, is not new.
+	firstAlert := c.markAlerted(upstream, tool, pin.Hash)
+	if (record.Pending != nil && record.Pending.Hash == pin.Hash) || !firstAlert {
 		return nil
 	}
 	if record.Approved == nil {
@@ -236,6 +243,19 @@ func (c *Checker) quarantine(ctx context.Context, upstream, tool string, pin Pin
 		"upstream", upstream, "tool", tool, "approved_hash", record.Approved.Hash, "new_hash", pin.Hash)
 	c.alert(upstream, tool, ReasonChanged)
 	return nil
+}
+
+// markAlerted records hash as the tool's alerted pending version and
+// reports whether it wasn't already.
+func (c *Checker) markAlerted(upstream, tool, hash string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := toolKey{upstream, tool}
+	if c.alerted[key] == hash {
+		return false
+	}
+	c.alerted[key] = hash
+	return true
 }
 
 func (c *Checker) alert(upstream, tool string, reason Reason) {

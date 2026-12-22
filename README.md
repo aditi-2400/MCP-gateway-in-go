@@ -47,7 +47,9 @@ flowchart TD
   B -.->|open| X4["Refused at once<br/>#quot;upstream unavailable#quot;<br/>tools leave tools/list"]:::refusal
   B --> TO["Per-upstream timeout<br/>from the config, never retried"]:::resilience
   TO -.->|too slow| X5["Error reply<br/>#quot;upstream timed out#quot;<br/>counts for the breaker"]:::refusal
-  TO --> U1 & U2
+  TO --> SV["Restart supervisor<br/>one per upstream<br/>restarts a crashed server: 1s, 2s ... 30s"]:::resilience
+  SV -.->|crashed| X7["Down while restarting<br/>#quot;upstream unavailable#quot;<br/>tools leave tools/list"]:::refusal
+  SV --> U1 & U2
   U1["upstream #quot;alpha#quot;<br/>tools: alpha__echo, ..."]:::upstream
   U2["upstream #quot;beta#quot;<br/>tools: beta__echo, ..."]:::upstream
   classDef client fill:#f3f4f6,stroke:#4b5563,color:#111827
@@ -93,7 +95,7 @@ When an upstream doesn't reply, the client gets a JSON-RPC error (`-32603`) sayi
 | Rate limiting | Token bucket per agent and per tool | Built |
 | Audit log | Append-only SQLite log of every tool call, with redacted arguments | Built |
 | Observability | Prometheus metrics and OpenTelemetry traces | Built |
-| Resilience | Timeouts, circuit breakers, no automatic retries on tools with side effects | Built, with logs and metrics |
+| Resilience | Timeouts, circuit breakers, restarting crashed servers, no automatic retries on tools with side effects | Built, with logs and metrics |
 | Description pinning | Hashes each tool's description and schema, and quarantines a new or changed tool until a person approves it | Built |
 
 ## Design rules
@@ -148,6 +150,8 @@ make test     # tests only
 make fmt      # format all files
 make build    # builds bin/gateway
 make fuzz     # fuzzes the parsers for untrusted input, 30s each (FUZZTIME=5m for longer)
+make demo     # runs the demo below
+make bench    # reruns the benchmarks (several minutes)
 ```
 
 The fuzz tests check properties that must hold for any input: the JSON-RPC parser never panics, only gives parse or invalid-request errors, accepts only messages that follow JSON-RPC's rules, and a parsed message encodes and parses back to the same message; the stdio line reader matches a simple reference; and a tool fingerprint stays the same when its own stored definition is fingerprinted again. Their seed inputs also run as normal tests in `make check`. One thing fuzzing showed: when the gateway forwards a message it re-encodes it, so `<`, `>`, `&`, U+2028, and U+2029 inside strings come out escaped (`\u003c` and so on). The JSON means the same, but it isn't byte for byte what the client sent.
@@ -406,13 +410,25 @@ Pick `mcp-gateway` under Service and click Find Traces. Jaeger keeps traces in m
 - The search only covers the Lookback window, "Last 1 hour" by default. Older traces are still there; make the window bigger to see them.
 - A span is named after its tool only once the gateway has fetched that upstream's tool list. Calls sent before that are named plain `tools/call`. The tool name is still in the `gen_ai.tool.name` attribute.
 
+## Demo
+
+`make demo` runs [scripts/demo.sh](scripts/demo.sh). It starts the gateway over stdio in front of the fake upstream, with an agent that may call `fake__echo` (with no "password" in the text) and `fake__count` (2 per minute), and nothing else. Then it shows:
+
+1. An allowed call to `fake__echo` goes through.
+2. A call to `fake__add`, which no rule allows, is blocked. The agent gets "Unknown tool", the same as for a tool that doesn't exist, so it can't find out what it isn't allowed to call. An `echo` whose text has "password" in it is blocked too, with a tool error that says which check failed.
+3. A burst of five `fake__count` calls: two go through, three are rate limited.
+4. `gateway audit` lists every one of those calls as `allowed`, `denied`, or `rate_limited`.
+5. The fake server is restarted with `-poison echo`, which adds a hidden instruction to echo's description. Pinning quarantines it: `echo` leaves `tools/list`, a call to it is refused, the log warns `tool quarantined: definition changed since it was approved`, `mcpgw_tool_quarantined_total{reason="changed"}` goes to 1, and `gateway pins list` shows it waiting for review.
+
+It needs `curl` for the metrics step, and uses port 19090 for it (`DEMO_METRICS_ADDR` changes that). Everything it writes goes into a new `bin/demo.XXXXXX` folder.
+
 ## Benchmarks
 
-Measured with `make bench` on a MacBook Air (Apple M3, 8 cores, macOS), Go 1.26.4, at commit `61cd5be` with no uncommitted changes. Every result, down to each single call's time, is saved in [bench/results](bench/results), and the numbers below come from those two files.
+Measured with `make bench` on a MacBook Air (Apple M3, 8 cores, macOS), Go 1.26.4, at commit `027bdef` with no uncommitted changes. Every result, down to each single call's time, is saved in [bench/results](bench/results), and the numbers below come from the two `20261222T065050Z` files.
 
 Each run has 5 rounds. The tables show the median round, with the lowest and highest round in brackets.
 
-These numbers were measured before timeouts, circuit breakers, and tool pinning were added. They will be rerun.
+Everything that is on by default was on: API key auth, policy, rate limit, audit log, tool pinning (with `trust_on_first_use`, so the fake's tools pass), the circuit breaker, the call timeout, and the restart supervisor. Metrics (`-metrics`) and tracing (`-trace`) are opt-in and were off.
 
 ### What is measured
 
@@ -428,26 +444,27 @@ Added by the gateway over stdio, one call at a time (direct calls take about 22�
 
 | Policy | p50 | p99 |
 |---|---|---|
-| minimal | 47.6µs [47.2 to 49.0] | 154.2µs [131.7 to 155.3] |
-| realistic | 53.2µs [51.9 to 65.2] | 159.6µs [153.5 to 225.7] |
+| minimal | 49.4µs [48.2 to 55.0] | 166.2µs [157.7 to 203.4] |
+| realistic | 53.1µs [51.9 to 54.3] | 164.6µs [161.1 to 169.2] |
 
 HTTP throughput:
 
 | Clients | minimal calls/s | realistic calls/s | p99 (minimal / realistic) |
 |---|---|---|---|
-| 1 | 10,412 [10,373 to 10,445] | 9,676 [9,530 to 9,879] | 0.24ms / 0.26ms |
-| 8 | 19,290 [19,198 to 19,357] | 17,924 [17,298 to 17,947] | 5.4ms / 5.4ms |
-| 32 | 20,063 [19,592 to 20,305] | 18,460 [17,357 to 19,140] | 13.9ms / 14.4ms |
+| 1 | 10,030 [9,969 to 10,095] | 9,429 [7,047 to 9,609] | 0.26ms / 0.27ms |
+| 8 | 18,108 [16,995 to 18,520] | 17,668 [17,283 to 18,053] | 6.0ms / 4.4ms |
+| 32 | 17,518 [17,016 to 17,757] | 17,300 [15,492 to 17,702] | 16.2ms / 16.3ms |
 
-No call was refused in either run (about 2.4 million HTTP calls in all).
+About 2.2 million HTTP calls in all. 64 were refused, all in one round of the realistic run at 32 clients, because the audit queue was full (see below).
 
 ### What the numbers say
 
-- The gateway adds under 0.1ms at p50 and under 0.25ms at p99 to a stdio call, in every round of both runs.
-- The realistic policy costs about 6µs per call and about 7% of throughput at 8 clients. The lowest-to-highest ranges of the two runs don't overlap, so the difference is bigger than the noise between rounds.
-- Throughput stops growing at about 8 clients. Past that, more clients only make each call wait longer (p99 goes from 5ms to 14ms).
+- The gateway adds about 0.05ms at p50 and under 0.21ms at p99 to a stdio call, in every round of both runs.
+- In this run the realistic policy's cost doesn't stand out from the noise: its ranges overlap with the minimal policy's at every point. An earlier run, at commit `61cd5be`, measured about 6µs and 7% of throughput for it.
+- Throughput stops growing at about 8 clients. Past that, more clients only make each call wait longer (p99 goes from about 5ms to 16ms).
 - The limit is the audit log. Measured on its own with `go test ./internal/audit -bench RecorderSQLite`, it saves about 30,000 to 37,000 entries/s on this laptop, while one upstream pipe handles about 120,000 calls/s (`go test ./internal/upstream -bench ConnCallsInParallel`). These two came from profiling at commit `7fcc2d6` and are not in the results files. Bigger batches and `synchronous=NORMAL` didn't help.
-- When calls come in faster than the log can save them, the audit queue fills and the gateway refuses calls with "audit log unavailable" instead of running them unrecorded. In earlier runs with 128 clients this happened, and rarely (3 calls in 250,000) it also happened with 1 client, which points to the writer sometimes pausing for about 100ms.
+- When calls come in faster than the log can save them, the audit queue fills and the gateway refuses calls with "audit log unavailable" instead of running them unrecorded. That is what the 64 refused calls were.
+- Compared with the run at `61cd5be` (before timeouts, breakers, pinning, and restarts), stdio latency is about the same and HTTP throughput is 6% lower at 8 clients and 13% lower at 32. The OS was updated between the two runs, so that difference can't be put on the new features alone. The older files are kept in `bench/results` for comparison.
 
 ### Caveats
 
@@ -469,8 +486,7 @@ To run it yourself, close busy programs and run `make bench`. It takes several m
 - The gateway doesn't support `subscriptions/listen` yet, so list-changed notifications don't reach clients.
 - Tools are only checked against their pins when a client lists or calls them, so a changed tool raises its alert then, not when the gateway starts.
 - A call to a quarantined tool still uses a rate limit token, since the rate limit runs before the router.
-
-These are planned for Week 5.
+- Only the fake upstream has been tested. A run in front of a real MCP server, like the reference filesystem server, is the next thing to do.
 
 ## Roadmap
 
@@ -478,6 +494,6 @@ These are planned for Week 5.
 2. Multiple upstreams, tool namespacing, Streamable HTTP frontend (done)
 3. API key auth and the policy engine (done)
 4. Rate limiting, audit log, metrics (done)
-5. Timeouts, circuit breakers, description pinning, load tests, demo (timeouts, circuit breakers, pinning, and load tests done)
+5. Timeouts, circuit breakers, restarts, description pinning, fuzzing, load tests, demo (done)
 
 Benchmark numbers are in [Benchmarks](#benchmarks).

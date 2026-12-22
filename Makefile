@@ -1,4 +1,4 @@
-.PHONY: all build test vet fmt fmt-check check fuzz run bench clean
+.PHONY: all build test vet fmt fmt-check check fuzz run bench demo clean
 
 BIN_DIR := bin
 GATEWAY := $(BIN_DIR)/gateway
@@ -64,6 +64,11 @@ bench: build
 		echo "== policy $$policy"; \
 		$(BIN_DIR)/loadtest -policy $$policy -out bench/results/$$stamp-$$policy.json || exit 1; \
 	done
+
+# Runs the demo against the fake upstream: an allowed call, a forbidden tool,
+# a rate-limited burst, the audit log, and a pinning alert. See scripts/demo.sh.
+demo:
+	@bash scripts/demo.sh
 
 clean:
 	rm -rf $(BIN_DIR)

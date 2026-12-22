@@ -426,3 +426,51 @@ func TestCheckerDropsCheckFromBeforeForget(t *testing.T) {
 	}
 	f.wantStatus(t, "fs", "read", Unchecked)
 }
+
+// loadBarrierStore lets a set number of Loads finish before any of them
+// returns, so concurrent checks all read the store before any writes to it.
+type loadBarrierStore struct {
+	*MemoryStore
+	wg *sync.WaitGroup
+}
+
+func (b loadBarrierStore) Load(ctx context.Context, upstream string) (bool, map[string]ToolRecord, error) {
+	known, records, err := b.MemoryStore.Load(ctx, upstream)
+	b.wg.Done()
+	b.wg.Wait()
+	return known, records, err
+}
+
+// Found by the demo: a tools/list and a call that arrive together both
+// check the same changed tool, and each saw no pending version, so the
+// change was alerted (and counted) twice.
+func TestCheckerAlertsOnceForConcurrentChecks(t *testing.T) {
+	mem := NewMemoryStore()
+	f := newChecker(t, mem, "fs")
+	f.check(t, "fs", readV1)
+
+	var loads sync.WaitGroup
+	loads.Add(2)
+	var mu sync.Mutex
+	var reasons []Reason
+	c, err := NewChecker(loadBarrierStore{mem, &loads}, CheckerOptions{OnQuarantine: func(_, _ string, r Reason) {
+		mu.Lock()
+		defer mu.Unlock()
+		reasons = append(reasons, r)
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			if _, err := c.Check(context.Background(), "fs", 0, toolsOf(readV2)); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if len(reasons) != 1 || reasons[0] != ReasonChanged {
+		t.Fatalf("alerts = %v, want one changed", reasons)
+	}
+}
